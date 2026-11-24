@@ -329,6 +329,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvTransportNotice: TextView
     private lateinit var restrictedMobileDots: SlidingDotsIndicatorView
     private lateinit var tvStatus: com.example.nova.StrokeTextView
+    private lateinit var dashboard: RouteDashboard
     private lateinit var btnConnect: GlowPillButton
     private lateinit var btnNextProfile: GlowPillButton
     private lateinit var btnInstallUpdate: com.example.nova.UpdateChipView
@@ -1284,6 +1285,23 @@ class MainActivity : AppCompatActivity() {
         }
         updateUiByState(startupState)
         setupIpInteractions()
+        val returnHome = object : androidx.activity.OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                isEnabled = false
+                mainRoot.visibility = View.INVISIBLE
+                dashboard.root.visibility = View.VISIBLE
+                dashboard.root.requestFocus()
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, returnHome)
+        dashboard = RouteDashboard(this, clientData, { btnConnect.performClick() }, { btnConnect.isEnabled }, {
+            dashboard.root.visibility = View.GONE
+            mainRoot.visibility = View.VISIBLE
+            btnConnect.requestFocus()
+            returnHome.isEnabled = true
+        }, ::refreshMainRegionSelector)
+        addContentView(dashboard.root, ViewGroup.LayoutParams(-1,-1))
+        mainRoot.visibility = View.INVISIBLE
         maybeHandleAutomationIntent(intent)
         maybeHandleWidgetIntent(intent)
         
@@ -1763,6 +1781,7 @@ class MainActivity : AppCompatActivity() {
     
     override fun onResume() {
         super.onResume()
+        if (::dashboard.isInitialized) dashboard.resume()
         isActivityResumed = true
         resumeBackdropAnimation()
         refreshImportedProfilesField()
@@ -1809,7 +1828,6 @@ class MainActivity : AppCompatActivity() {
             restoreDirectUiSnapshot()
         }
         updateUiByState(resumedState)
-        prewarmRestrictedMobileDetectionIfNeeded(resumedState)
         if (resumedState == NovaVpnService.STATE_CONNECTED || isTunnelConnected()) {
             requestImmediateVpnHealthRecheck(
                 minIntervalMs = 5_000L,
@@ -1821,6 +1839,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (::dashboard.isInitialized) dashboard.pause()
         super.onPause()
         isActivityResumed = false
         pauseBackdropAnimation()
@@ -7053,35 +7072,6 @@ class MainActivity : AppCompatActivity() {
                 this,
                 ComponentName(this, NovaTileService::class.java)
             )
-        }
-    }
-
-    private fun prewarmRestrictedMobileDetectionIfNeeded(state: String) {
-        if (state != NovaVpnService.STATE_STOPPED) return
-        if (findCurrentVpnNetwork() != null) return
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        val active = cm.activeNetwork ?: return
-        val networkId = RestrictedMobileDetector.buildNetworkId(active) ?: return
-        val caps = cm.getNetworkCapabilities(active) ?: return
-        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-        if (clientData.getCachedRestrictedMobileStatus(networkId) != null) return
-
-        ipExecutor.execute {
-            val detected = RestrictedMobileDetector.detect(cm, active) ?: return@execute
-            clientData.cacheRestrictedMobileStatus(networkId, detected)
-            LogManager.log(
-                if (detected) {
-                    "На активной мобильной сети заранее обнаружен режим белых списков. " +
-                        "При следующем WARP-подключении AUTO-маскировка сразу ограничится доменами из white.sni."
-                } else {
-                    "На активной мобильной сети публичные DNS IP доступны. " +
-                    "При следующем WARP-подключении AUTO-маскировку можно не форсировать заранее."
-                }
-            )
-            Handler(Looper.getMainLooper()).post {
-                refreshRestrictedMobileIndicator()
-            }
         }
     }
 

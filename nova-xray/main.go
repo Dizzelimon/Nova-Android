@@ -30,6 +30,7 @@ static int nova_invoke_protect(nova_protect_fn fn, int fd) {
 import "C"
 
 import (
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,39 +44,50 @@ import (
 )
 
 var (
-	mu       sync.Mutex
-	instance *core.Instance
-	protect  C.nova_protect_fn
+	mu                sync.Mutex
+	instance          *core.Instance
+	protect           C.nova_protect_fn
+	protectorMu       sync.RWMutex
+	registerProtector sync.Once
 )
 
-//export NovaXraySetProtector
-//
 // Принимает указатель на C-функцию, которая передаёт fd в VpnService.protect.
 // Передать 0, чтобы отключить.
+//
+//export NovaXraySetProtector
 func NovaXraySetProtector(fn C.nova_protect_fn) {
-	mu.Lock()
-	defer mu.Unlock()
+	protectorMu.Lock()
 	protect = fn
-
-	internet.RegisterDialerController(func(network, address string, conn syscall.RawConn) error {
-		mu.Lock()
-		callback := protect
-		mu.Unlock()
-		if callback == nil {
-			return nil
-		}
-		return conn.Control(func(fd uintptr) {
-			C.nova_invoke_protect(callback, C.int(fd))
+	protectorMu.Unlock()
+	registerProtector.Do(func() {
+		internet.RegisterDialerController(func(network, address string, conn syscall.RawConn) error {
+			protectorMu.RLock()
+			defer protectorMu.RUnlock()
+			if protect == nil {
+				return nil
+			}
+			return conn.Control(func(fd uintptr) {
+				C.nova_invoke_protect(protect, C.int(fd))
+			})
 		})
 	})
 }
 
-//export NovaXrayStart
-//
 // Запускает ядро по конфигурации в формате Xray JSON.
 // Возвращает пустую строку при успехе или текст ошибки. Строку освобождает
 // вызывающая сторона через NovaXrayFree.
+//
+//export NovaXrayStart
 func NovaXrayStart(configJSON *C.char) *C.char {
+	return start(configJSON, "")
+}
+
+//export NovaXrayStartWithAssets
+func NovaXrayStartWithAssets(configJSON, directory *C.char) *C.char {
+	return start(configJSON, C.GoString(directory))
+}
+
+func start(configJSON *C.char, directory string) *C.char {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -83,6 +95,11 @@ func NovaXrayStart(configJSON *C.char) *C.char {
 		return C.CString("xray already running")
 	}
 
+	if directory != "" {
+		if err := os.Setenv("xray.location.asset", directory); err != nil {
+			return C.CString("cannot set Xray asset directory")
+		}
+	}
 	config, err := serial.LoadJSONConfig(strings.NewReader(C.GoString(configJSON)))
 	if err != nil {
 		return C.CString("config: " + err.Error())

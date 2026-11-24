@@ -293,6 +293,9 @@ class LocalProxyActivity : AppCompatActivity() {
         }
         val shared = endpoints.count { it.downstream }
         tvSummary.text = buildString {
+            if (running && serviceConnected && RouteStore.snapshot(this@LocalProxyActivity).optBoolean("gateway")) {
+                appendLine("Раздача через белый список • HTTP / SOCKS5")
+            }
             append("Протоколы: HTTP, HTTPS CONNECT, SOCKS5. Порт ${clientData.getLocalProxyPort()}.")
             append(" Адрес остаётся доступен и без VPN, так что настроить клиента можно заранее.")
             if (shared == 0) {

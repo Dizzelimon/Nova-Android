@@ -48,3 +48,12 @@ Nova распространяется на условиях GNU General Public L
 
 Выбор — ближайшие по духу открытые аналоги к шрифтам игр (Fontin, Exocet, Pricedown-подобный
 гротеск), а не сами шрифты игр: их лицензии не открытые.
+
+## Данные маршрутизации RU CDN
+
+Скрипт `tools/build_ru_geodata.py` проверяет SHA-256 исходных файлов, извлекает категорию CATEGORY-RU и преобразует российские диапазоны IPv4/IPv6 в формат Xray. Уведомления о лицензиях входят в APK рядом с базами.
+
+- [v2fly/domain-list-community, dlc.dat, выпуск 20261121064510](https://github.com/v2fly/domain-list-community/releases/download/20261121064510/dlc.dat), MIT.
+- [DB-IP Country Lite, ноябрь 2026](https://download.db-ip.com/free/dbip-country-lite-2026-11.csv.gz), [IP geolocation by DB-IP](https://db-ip.com), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Модуль nova-turn использует библиотеки Pion WebRTC, ICE, TURN и DataChannel по лицензии MIT.

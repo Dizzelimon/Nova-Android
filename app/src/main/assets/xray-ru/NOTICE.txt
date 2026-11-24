@@ -1,0 +1,5 @@
+geosite.dat contains CATEGORY-RU from v2fly/domain-list-community, release 20261121064510.
+Copyright (c) 2018-2019 V2Ray. See LICENSE-domain-list.txt.
+geoip.dat contains the Russian IPv4 and IPv6 ranges selected and aggregated from
+DB-IP Country Lite, November 2026. IP geolocation by DB-IP (https://db-ip.com).
+Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).

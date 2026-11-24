@@ -1820,7 +1820,7 @@ class SettingsActivity : AppCompatActivity() {
 
             exported.mapCatching { exportFile ->
 
-                val uri = FileProvider.getUriForFile(this@SettingsActivity, "com.brent.nova.provider", exportFile)
+                val uri = FileProvider.getUriForFile(this@SettingsActivity, "$packageName.provider", exportFile)
 
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
 

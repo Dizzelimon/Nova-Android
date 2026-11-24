@@ -279,6 +279,15 @@ android {
             buildConfigField("String", "OPERA_RELAY_PASSWORD", operaRelayPassword.asBuildConfigString())
             buildConfigField("String", "RELAY_KEY_ID", relayKeyId.asBuildConfigString())
         }
+        create("community") {
+            initWith(getByName("debug"))
+            isDebuggable = false
+            applicationIdSuffix = ".community"
+            versionNameSuffix = "-community.1"
+            signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
+            matchingFallbacks += listOf("debug")
+            buildConfigField("boolean", "UPDATER_ENABLED", "false")
+        }
     }
 
     compileOptions {
@@ -503,5 +512,7 @@ dependencies {
     // Версия 0.4.8.x, а не 0.4.9.x: та требует compileSdk 37, у нас 35.
     implementation("info.guardianproject:tor-android:0.4.8.22")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     testImplementation("org.json:json:20240303")
 }

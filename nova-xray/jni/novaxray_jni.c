@@ -10,6 +10,7 @@
 #include <string.h>
 
 extern char *NovaXrayStart(char *configJSON);
+extern char *NovaXrayStartWithAssets(char *, char *);
 extern void NovaXrayStop(void);
 extern int NovaXrayIsRunning(void);
 extern char *NovaXrayVersion(void);
@@ -52,13 +53,14 @@ static int nova_protect_fd(int fd) {
 
 JNIEXPORT void JNICALL
 Java_com_example_nova_XrayBridge_nativeSetProtector(JNIEnv *env, jclass clazz, jobject service) {
+    // Wait for callbacks still using the old global reference before releasing it.
+    NovaXraySetProtector(NULL);
     if (g_protector != NULL) {
         (*env)->DeleteGlobalRef(env, g_protector);
         g_protector = NULL;
         g_protect_method = NULL;
     }
     if (service == NULL) {
-        NovaXraySetProtector(NULL);
         return;
     }
     g_protector = (*env)->NewGlobalRef(env, service);
@@ -82,6 +84,23 @@ Java_com_example_nova_XrayBridge_nativeStart(JNIEnv *env, jclass clazz, jstring 
     (*env)->ReleaseStringUTFChars(env, config, config_utf);
 
     jstring result = (*env)->NewStringUTF(env, error == NULL ? "" : error);
+    NovaXrayFree(error);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_nova_XrayBridge_nativeStartWithAssets(JNIEnv *env, jclass clazz, jstring config, jstring directory) {
+    const char *dir = (*env)->GetStringUTFChars(env, directory, NULL);
+    if (dir == NULL) return NULL;
+    const char *json = (*env)->GetStringUTFChars(env, config, NULL);
+    if (json == NULL) {
+        (*env)->ReleaseStringUTFChars(env, directory, dir);
+        return NULL;
+    }
+    char *error = NovaXrayStartWithAssets((char *)json, (char *)dir);
+    (*env)->ReleaseStringUTFChars(env, config, json);
+    (*env)->ReleaseStringUTFChars(env, directory, dir);
+    jstring result = (*env)->NewStringUTF(env, error == NULL ? "core error" : error);
     NovaXrayFree(error);
     return result;
 }

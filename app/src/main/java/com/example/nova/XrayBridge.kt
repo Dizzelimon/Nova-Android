@@ -85,13 +85,13 @@ object XrayBridge {
      * ошибкой `xray already running`, и при реконнекте после смены сети фаза VLESS
      * из-за этого срывалась, хотя узел был жив.
      */
-    fun start(configJson: String): String {
+    fun start(configJson: String, assetDir: String? = null): String {
         if (!ensureLoaded()) return "библиотека Xray недоступна: ${lastLoadError()}"
         return onCoreThread(25L, "ядро Xray не ответило на запуск") {
             if (nativeIsRunning()) {
                 nativeStop()
             }
-            nativeStart(configJson)
+            if (assetDir == null) nativeStart(configJson) else nativeStartWithAssets(configJson, assetDir)
         }
     }
 
@@ -110,6 +110,9 @@ object XrayBridge {
 
     @JvmStatic
     private external fun nativeStart(configJson: String): String
+
+    @JvmStatic
+    private external fun nativeStartWithAssets(configJson: String, assetDir: String): String
 
     @JvmStatic
     private external fun nativeStop()

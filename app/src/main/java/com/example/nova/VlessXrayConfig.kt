@@ -26,7 +26,10 @@ object VlessXrayConfig {
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", logLevel))
         root.put("inbounds", JSONArray().put(buildSocksInbound(socksHost, socksPort)))
-        root.put("outbounds", JSONArray().put(buildVlessOutbound(config)))
+        val whitelist = RuCdnProfile.isMarked(config)
+        val profile = if (whitelist) RuCdnProfile.prepare(config) else config
+        root.put("outbounds", JSONArray().put(buildVlessOutbound(profile)))
+        if (whitelist) RuCdnProfile.configure(root)
         return root.toString()
     }
 

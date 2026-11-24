@@ -23,6 +23,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 object LocalAppProxyManager {
+    @Volatile private var restrictedPort: Int? = null
+    private val routedClients = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
+
+    @Synchronized fun restrictRoute(port: Int?) {
+        if (port == restrictedPort) return
+        restrictedPort = port
+        routedClients.forEach { runCatching { it.close() } }
+    }
+
 
     private const val LOOPBACK_HOST = "127.0.0.1"
     private const val MAX_FAILED_AUTH_PER_MINUTE = 5
@@ -67,7 +76,7 @@ object LocalAppProxyManager {
         GatewayWireGuard.syncServer(
             context = appContext,
             shouldRun = shouldRun,
-            egressAllowed = GatewayPassthroughPolicy.egressAllowed(
+            egressAllowed = restrictedPort == null && GatewayPassthroughPolicy.egressAllowed(
                 connected = serviceState == NovaVpnService.STATE_CONNECTED,
                 allowDirect = clientData.isGatewayAllowDirectWithoutVpn(),
                 passthrough = clientData.isGatewayPassthroughMode(),
@@ -258,6 +267,7 @@ object LocalAppProxyManager {
         clientSocket: Socket,
         logger: (String) -> Unit,
     ) {
+        routedClients.add(clientSocket)
         try {
             clientSocket.use { socket ->
                 socket.soTimeout = 20_000
@@ -291,6 +301,7 @@ object LocalAppProxyManager {
                 logger("Локальный прокси: ошибка клиентского соединения: ${t.message ?: t::class.java.simpleName}")
             }
         }
+        finally { routedClients.remove(clientSocket) }
     }
 
     private fun isBenignClientDisconnect(t: Throwable): Boolean {
@@ -375,7 +386,7 @@ object LocalAppProxyManager {
             logger("Локальный прокси HTTP CONNECT: открываем туннель до ${target.host}:${target.port}.")
             val upstream = openTargetSocket(context, target.host, target.port) ?: run {
                 logger("Локальный прокси HTTP CONNECT: не удалось открыть туннель до ${target.host}:${target.port}.")
-                writeHttpError(output, 502, "Bad Gateway")
+                if (restrictedPort == 0) writeTunnelUnavailable(output) else writeHttpError(output, 502, "Bad Gateway")
                 return
             }
             upstream.use {
@@ -401,7 +412,7 @@ object LocalAppProxyManager {
             return
         }
         val proxyData = ClientData(context)
-        val usingOperaBackend = GatewayPassthroughPolicy.useOperaUpstream(
+        val usingOperaBackend = restrictedPort == null && GatewayPassthroughPolicy.useOperaUpstream(
             proxyData.getServiceBackend(),
             proxyData.isGatewayPassthroughMode(),
         )
@@ -410,7 +421,7 @@ object LocalAppProxyManager {
         } else {
             openDirectSocket(context, target.host, target.port)
         } ?: run {
-            writeHttpError(output, 502, "Bad Gateway")
+            if (restrictedPort == 0) writeTunnelUnavailable(output) else writeHttpError(output, 502, "Bad Gateway")
             return
         }
         upstream.use { remote ->
@@ -560,7 +571,7 @@ object LocalAppProxyManager {
         logger("Локальный прокси SOCKS5 CONNECT: открываем туннель до $host:$port.")
         val upstream = openTargetSocket(context, host, port) ?: run {
             logger("Локальный прокси SOCKS5 CONNECT: не удалось открыть туннель до $host:$port.")
-            writeSocks5Reply(output, 0x05)
+            writeSocks5Reply(output, if (restrictedPort == 0) 0x02 else 0x05)
             return
         }
         upstream.use {
@@ -587,6 +598,7 @@ object LocalAppProxyManager {
      * отвечаем понятной ошибкой и ждём, пока туннель поднимется.
      */
     private fun tunnelBlocksTraffic(context: Context): Boolean {
+        restrictedPort?.let { return it <= 0 }
         val clientData = ClientData(context)
         if (clientData.getServiceState() == NovaVpnService.STATE_CONNECTED) return false
         return GatewayPassthroughPolicy.tunnelBlocksTraffic(
@@ -666,7 +678,7 @@ object LocalAppProxyManager {
 
     private fun openTargetSocket(context: Context, host: String, port: Int): Socket? {
         val clientData = ClientData(context)
-        val viaOpera = GatewayPassthroughPolicy.useOperaUpstream(
+        val viaOpera = restrictedPort == null && GatewayPassthroughPolicy.useOperaUpstream(
             clientData.getServiceBackend(),
             clientData.isGatewayPassthroughMode(),
         )
@@ -678,6 +690,14 @@ object LocalAppProxyManager {
     }
 
     private fun openDirectSocket(context: Context, host: String, port: Int): Socket? {
+        restrictedPort?.let { local ->
+            if (local !in 1..65535) return null
+            val socket = Socket(java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", local)))
+            return try {
+                socket.connect(InetSocketAddress.createUnresolved(host, port), 8000)
+                socket
+            } catch (_: java.io.IOException) { socket.close(); null }
+        }
         return runCatching {
             Socket().apply {
                 soTimeout = 20_000

@@ -5,3 +5,4 @@
 *.patch text eol=lf
 *.lock text eol=lf
 gradlew text eol=lf
+app/src/main/assets/xray-ru/*.dat binary
