@@ -283,7 +283,7 @@ android {
             initWith(getByName("debug"))
             isDebuggable = false
             applicationIdSuffix = ".community"
-            versionNameSuffix = "-community.1"
+            versionNameSuffix = "-community.2"
             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             matchingFallbacks += listOf("debug")
             buildConfigField("boolean", "UPDATER_ENABLED", "false")
@@ -291,6 +291,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
@@ -324,6 +325,12 @@ android {
                 "org/bouncycastle/x509/CertPathReviewerMessages_de.properties",
             )
         }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("community")) { variant ->
+        variant.outputs.forEach { it.versionCode.set(170) }
     }
 }
 
@@ -498,6 +505,8 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
     implementation(libs.androidx.core.ktx)
+    implementation("org.jsoup:jsoup:1.24.1")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     implementation(libs.androidx.appcompat)
     implementation(libs.material)
     implementation(libs.androidx.constraintlayout)
