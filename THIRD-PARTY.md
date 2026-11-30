@@ -57,3 +57,7 @@ Nova распространяется на условиях GNU General Public L
 - [DB-IP Country Lite, ноябрь 2026](https://download.db-ip.com/free/dbip-country-lite-2026-11.csv.gz), [IP geolocation by DB-IP](https://db-ip.com), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 Модуль nova-turn использует библиотеки Pion WebRTC, ICE, TURN и DataChannel по лицензии MIT.
+
+## jsoup
+
+The text reader uses jsoup 1.24.1 under the MIT License. The APK includes its license in META-INF/jsoup/LICENSE.
