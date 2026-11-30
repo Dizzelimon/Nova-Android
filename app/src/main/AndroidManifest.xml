@@ -194,6 +194,14 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.Nova.Settings" />
 
+        <activity android:name=".ReaderActivity" android:exported="false"
+            android:label="Без VPN" android:theme="@style/Theme.Nova.Settings" />
+        <service android:name=".StandaloneProxyService" android:exported="false"
+            android:foregroundServiceType="specialUse" android:stopWithTask="true">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started loopback SOCKS proxy for selected applications" />
+        </service>
+
         <service
             android:name=".NovaVpnService"
             android:process=":vpn"
