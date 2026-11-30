@@ -1307,7 +1307,7 @@ class MainActivity : AppCompatActivity() {
         
         if (isFirstAppLaunch) {
             clientData.setIsFirstLaunch(false)
-            triggerFirstLaunchAutoConnect()
+            if (BuildConfig.BUILD_TYPE != "community") triggerFirstLaunchAutoConnect()
             scheduleDeferredNotificationPermissionRequest()
         } else {
             maybeRequestNotificationPermission()

@@ -97,6 +97,9 @@ internal class RouteDashboard(
             }.start()
             connect()
         }
+        row(page,button("Читать без VPN • локальный прокси").apply { setOnClickListener {
+            activity.startActivity(Intent(activity, ReaderActivity::class.java))
+        } })
         row(page,mode); mode.setOnClickListener { selectMode() }
         row(page,button("Настроить CDN или TURN").apply { setOnClickListener { wizard() } })
         row(page,inspect); inspect.setOnClickListener { expanded = !expanded; render() }

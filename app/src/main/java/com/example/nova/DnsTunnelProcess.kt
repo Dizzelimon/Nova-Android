@@ -35,10 +35,14 @@ import java.util.concurrent.atomic.AtomicReference
  * приём, которым живут Opera и tor, и та же причина, по которой он обязателен
  * (G154).
  */
-object DnsTunnelProcess {
+object DnsTunnelProcess : StormDnsEngine("dnstunnel") {
+    const val BINARY = "libstormdns.so"
+}
+
+open class StormDnsEngine internal constructor(private val directoryName: String) {
 
     /** Имя исполняемого файла в каталоге родных библиотек. */
-    const val BINARY = "libstormdns.so"
+    private val binaryName = DnsTunnelProcess.BINARY
 
     /**
      * Сколько ждём готовности.
@@ -48,12 +52,12 @@ object DnsTunnelProcess {
      * первый заход по несущей часто пустой, и удача приходит со второго круга.
      * Минута с запасом — это «долго, но честно», а не «зависли».
      */
-    private const val READY_TIMEOUT_MS = 90_000L
-    private const val PORT_RELEASE_WAIT_MS = 2_000L
+    private val READY_TIMEOUT_MS = 90_000L
+    private val PORT_RELEASE_WAIT_MS = 2_000L
 
     /** Строки, которыми движок сам сообщает о судьбе сессии. */
-    private const val SESSION_UP_MARK = "Session Initialized Successfully"
-    private const val SESSION_DOWN_MARK = "Session initialization failed"
+    private val SESSION_UP_MARK = "Session Initialized Successfully"
+    private val SESSION_DOWN_MARK = "Session initialization failed"
 
     private val process = AtomicReference<Process?>(null)
 
@@ -69,7 +73,12 @@ object DnsTunnelProcess {
     private var sessionUp = false
 
     /** Идёт ли сейчас наш движок. */
-    fun isRunning(): Boolean = process.get()?.let { it.isAlive } ?: false
+    private fun alive(child: Process): Boolean = try {
+        child.exitValue()
+        false
+    } catch (_: IllegalThreadStateException) { true }
+
+    fun isRunning(): Boolean = process.get()?.let(::alive) ?: false
 
     /**
      * Работает ли туннель прямо сейчас.
@@ -84,7 +93,7 @@ object DnsTunnelProcess {
 
     /** Есть ли движок в этой сборке — на чужой ABI его может не быть. */
     fun isAvailable(context: Context): Boolean =
-        File(context.applicationInfo.nativeLibraryDir.orEmpty(), BINARY).exists()
+        File(context.applicationInfo.nativeLibraryDir.orEmpty(), binaryName).exists()
 
     /**
      * Поднимает туннель и возвращает порт локального SOCKS5; 0 — не поднялся.
@@ -103,13 +112,15 @@ object DnsTunnelProcess {
         preferredPort: Int = 0,
     ): Int {
         stop(logger)
-        killStale(logger)
+        val workDir = File(context.filesDir, directoryName)
+        val configFile = File(workDir, "client_config.toml")
+        killStale(configFile, logger)
         sessionUp = false
 
         val nativeLibDir = context.applicationInfo.nativeLibraryDir.orEmpty()
-        val binary = File(nativeLibDir, BINARY)
+        val binary = File(nativeLibDir, binaryName)
         if (!binary.exists()) {
-            logger("DNS: движок $BINARY не найден для ABI ${android.os.Build.SUPPORTED_ABIS.joinToString()}.")
+            logger("DNS: движок $binaryName не найден для ABI ${android.os.Build.SUPPORTED_ABIS.joinToString()}.")
             return 0
         }
 
@@ -129,8 +140,6 @@ object DnsTunnelProcess {
             return 0
         }
 
-        val workDir = File(context.filesDir, "dnstunnel")
-        val configFile = File(workDir, "client_config.toml")
         val resolverFile = File(workDir, "client_resolvers.txt")
         try {
             workDir.mkdirs()
@@ -184,14 +193,14 @@ object DnsTunnelProcess {
                 stop(logger)
                 return 0
             }
-            if (!started.isAlive) break
+            if (!alive(started)) break
         }
 
         val resolved = listenPort.get()
         if (resolved != 0) return resolved
 
         val reason = failure.get().ifEmpty {
-            if (started.isAlive) "движок не дошёл до готовности за ${READY_TIMEOUT_MS / 1000} с"
+            if (alive(started)) "движок не дошёл до готовности за ${READY_TIMEOUT_MS / 1000} с"
             else "движок завершился, не открыв порт"
         }
         logger("DNS: туннель не поднялся — $reason.")
@@ -203,10 +212,10 @@ object DnsTunnelProcess {
     fun stop(logger: (String) -> Unit) {
         sessionUp = false
         val running = process.getAndSet(null) ?: return
-        if (!running.isAlive) return
+        if (!alive(running)) return
         try {
             running.destroy()
-            if (!running.waitFor(1500, TimeUnit.MILLISECONDS)) {
+            if (android.os.Build.VERSION.SDK_INT >= 26 && !running.waitFor(1500, TimeUnit.MILLISECONDS)) {
                 running.destroyForcibly()
                 running.waitFor(1500, TimeUnit.MILLISECONDS)
             }
@@ -229,14 +238,16 @@ object DnsTunnelProcess {
      * лишь его собственные процессы — то самое ограничение, которое здесь
      * работает на нас.
      */
-    private fun killStale(logger: (String) -> Unit) {
+    private fun killStale(config: File, logger: (String) -> Unit) {
         val self = android.os.Process.myPid()
         val pids = File("/proc").list().orEmpty()
         for (entry in pids) {
             val pid = entry.toIntOrNull() ?: continue
             if (pid == self) continue
             val cmdline = runCatching { File("/proc/$entry/cmdline").readText() }.getOrNull() ?: continue
-            if (!cmdline.contains(BINARY)) continue
+            val args = cmdline.split('\u0000')
+            if (args.firstOrNull()?.substringAfterLast('/') != binaryName ||
+                args.windowed(2).none { it[0] == "-config" && it[1] == config.absolutePath }) continue
             runCatching { android.os.Process.killProcess(pid) }
             logger("DNS: снят осиротевший движок туннеля (pid $pid).")
         }
@@ -261,8 +272,8 @@ object DnsTunnelProcess {
                     val line = reader.readLine() ?: break
                     LogManager.d("DNS-движок: $line")
                     when {
-                        line.contains(SESSION_UP_MARK) -> sessionUp = true
-                        line.contains(SESSION_DOWN_MARK) -> sessionUp = false
+                        line.contains(SESSION_UP_MARK) && process.get() === running -> sessionUp = true
+                        line.contains(SESSION_DOWN_MARK) && process.get() === running -> sessionUp = false
                     }
                     if (listenPort.get() == 0) {
                         val port = StormDnsConfig.listenerPort(line)
@@ -280,7 +291,7 @@ object DnsTunnelProcess {
             // Труба закрылась вместе с процессом — это и есть штатный конец.
         } finally {
             ready.countDown()
-            sessionUp = false
+            if (process.get() === running) sessionUp = false
             // Движок, умерший под работающим туннелем, обязан сказать об этом:
             // молча он оставил бы VPN стоять поверх порта, который больше никто
             // не слушает (I4). Остановленный нами — не событие, его нет в карте.
