@@ -1,0 +1,41 @@
+name: Publish signed Community 3 assets
+
+on:
+  push:
+    branches: [release/community-3]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'Dizzelimon/Nova-Android'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Restore and verify the signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bsdiff
+          curl --fail --location --retry 3 'https://github.com/Dizzelimon/Nova-Android/releases/download/v1.35.2-community.2/Nova-Android-1.35.2-community.2.apk' -o "$RUNNER_TEMP/base.apk"
+          printf '%s  %s\n' 86ad1324ece44b92748994a404be326546d8e309946832020e2a4a1890aa14b1 "$RUNNER_TEMP/base.apk" | sha256sum --check
+          cat .release/community-3/delta-* > "$RUNNER_TEMP/update.bsdiff"
+          mkdir -p "$RUNNER_TEMP/nova-release"
+          apk="$RUNNER_TEMP/nova-release/Nova-Android-1.35.2-community.3.apk"
+          bspatch "$RUNNER_TEMP/base.apk" "$apk" "$RUNNER_TEMP/update.bsdiff"
+          printf '%s  %s\n' 27ce23376ee0d793309da79496704373a33d3631746c791792ad2faf124fcb99 "$apk" | sha256sum --check
+          printf '%s  %s\n' b40bc8519e8e041f480cc828d4ce32d23287099ae61de98c36097cf03a79b594 '.release/community-3/Nova-Whitelist-community.3.patch' | sha256sum --check
+      - name: Publish the APK and source patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create v1.35.2-community.3 \
+            "$RUNNER_TEMP/nova-release/Nova-Android-1.35.2-community.3.apk" \
+            .release/community-3/Nova-Whitelist-community.3.patch \
+            --repo Dizzelimon/Nova-Android \
+            --target fd9c61ebed6c85c48b43b846827406d3bcc52fd5 \
+            --title 'Nova Android 1.35.2 Community 3 — белые списки' \
+            --notes-file .release/community-3/notes.md

@@ -1,0 +1,788 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 926fbeaad151338b9f15618c225b2225de6b995f..5516c33c99adce0b3e1cb046cfa1e6770a14834f 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -283,7 +283,7 @@ android {
+             initWith(getByName("debug"))
+             isDebuggable = false
+             applicationIdSuffix = ".community"
+-            versionNameSuffix = "-community.2"
++            versionNameSuffix = "-community.3"
+             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
+             matchingFallbacks += listOf("debug")
+             buildConfigField("boolean", "UPDATER_ENABLED", "false")
+@@ -330,7 +330,7 @@ android {
+ 
+ androidComponents {
+     onVariants(selector().withBuildType("community")) { variant ->
+-        variant.outputs.forEach { it.versionCode.set(170) }
++        variant.outputs.forEach { it.versionCode.set(171) }
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/example/nova/DnsProfileStore.kt b/app/src/main/java/com/example/nova/DnsProfileStore.kt
+index b086b382db88ec2655528c88a081fec3474cf840..755552b332c8bd79eee154f0f8a57d9ab6929d15 100644
+--- a/app/src/main/java/com/example/nova/DnsProfileStore.kt
++++ b/app/src/main/java/com/example/nova/DnsProfileStore.kt
+@@ -96,6 +96,12 @@ data class DnsProfileList(
+      */
+     fun active(): DnsProfile? = profiles.firstOrNull { selectable(it) && it.usable }
+ 
++    /** White uses each usable profile in list order and the Nova profile as a final fallback. */
++    fun whitelistCandidates(): List<DnsProfile> {
++        val usable = profiles.filter { it.usable }
++        return usable.filterNot { it.builtIn } + usable.filter { it.builtIn }
++    }
++
+     /** Все адреса выбранного списка: свой, затем встроенный, иначе пусто. */
+     fun resolverAddresses(): List<String> {
+         if (resolverListId.isEmpty()) return emptyList()
+diff --git a/app/src/main/java/com/example/nova/DnsTunnelProcess.kt b/app/src/main/java/com/example/nova/DnsTunnelProcess.kt
+index a19531c104f72df4e1dd2aa596ff167303bdc40e..50e695394b64d647e8396be0c5cfca1f8056a321 100644
+--- a/app/src/main/java/com/example/nova/DnsTunnelProcess.kt
++++ b/app/src/main/java/com/example/nova/DnsTunnelProcess.kt
+@@ -185,8 +185,8 @@ open class StormDnsEngine internal constructor(private val directoryName: String
+             start()
+         }
+ 
+-        val deadline = System.currentTimeMillis() + READY_TIMEOUT_MS
+-        while (System.currentTimeMillis() < deadline) {
++        val deadline = android.os.SystemClock.elapsedRealtime() + READY_TIMEOUT_MS
++        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+             if (ready.await(500, TimeUnit.MILLISECONDS)) break
+             if (shouldAbort()) {
+                 logger("DNS: подъём движка прерван — отключение по ходу перебора несущих.")
+diff --git a/app/src/main/java/com/example/nova/NovaVpnService.kt b/app/src/main/java/com/example/nova/NovaVpnService.kt
+index 3ca3e3c1f3fb577751b5d71813dc17b79192a672..60b5895b06fa5bb5ed64027036069e73e1dc5804 100644
+--- a/app/src/main/java/com/example/nova/NovaVpnService.kt
++++ b/app/src/main/java/com/example/nova/NovaVpnService.kt
+@@ -309,6 +309,7 @@ class NovaVpnService : OperaNativeVpnService() {
+     private var probeUnderlay: android.net.Network? = null
+     @Volatile private var lastSurveyMode: WhitelistDetector.Mode? = null
+     @Volatile private var restrictedStep = false
++    @Volatile private var dnsRouteProfileId: String? = null
+     @Volatile private var turnPort = 0
+     @Volatile private var protectTurnTransition = false
+     private var transitionGuard: ParcelFileDescriptor? = null
+@@ -420,7 +421,7 @@ class NovaVpnService : OperaNativeVpnService() {
+         val cancelled = TunnelHealthProber.Result(TunnelHealthProber.Status.CANCELLED, 0, null, 0)
+         val flight = synchronized(healthProber) {
+             if (!current()) return cancelled
+-            healthProber.request(key, builder.build())
++            healthProber.request(key, builder.build(), slowDns = backend == BACKEND_DNS)
+         }
+         val result = if (Looper.myLooper() == Looper.getMainLooper()) flight.poll() ?: return null else flight.await()
+         synchronized(healthProber) {
+@@ -3328,7 +3329,11 @@ class NovaVpnService : OperaNativeVpnService() {
+             holdTurnGuard()
+             preferGracefulOperaStopOnce = true
+         }
+-        if (replacing == null) restrictedStep = false
++        dnsRouteProfileId = null
++        if (replacing == null) {
++            restrictedStep = false
++            RouteStore.update(this, "step" to null, "reason" to null, "failed" to null, "lastFreeze" to null)
++        }
+         refreshNetworkSurvey()
+         invalidateHealthProbe()
+         lastStoppedStateCleanupAtMs = 0L
+@@ -6330,6 +6335,18 @@ class NovaVpnService : OperaNativeVpnService() {
+         }
+     }
+ 
++    private data class CascadeStep(val chip: String, val dnsProfileId: String? = null)
++
++    private fun cascadeSteps(mode: WhitelistDetector.Mode?): List<CascadeStep> {
++        val standard = CascadePolicy.transports(mode, AUTO_CHAIN)
++        val dns = if (mode == WhitelistDetector.Mode.WHITELIST)
++            DnsProfileStore.read(this).whitelistCandidates() else emptyList()
++        return standard.flatMap { chip ->
++            if (chip == "dns" && dns.isNotEmpty()) dns.map { CascadeStep(chip, it.id) }
++            else listOf(CascadeStep(chip))
++        }
++    }
++
+     private fun autoChainSkipReason(chip: String, clientData: ClientData): String? = when (chip) {
+         "turn" -> if (TurnProcess.binary(this).canExecute() && RouteStore.turn(this) != null) null else "нет профиля TURN"
+         "ru-cdn" -> if (clientData.enabledVlessProfileLinks().any { link ->
+@@ -6366,7 +6383,8 @@ class NovaVpnService : OperaNativeVpnService() {
+         var exhausted = false
+         try {
+             try {
+-                refreshNetworkSurvey()?.get(6, TimeUnit.SECONDS)
++                val survey = refreshNetworkSurvey()
++                if (RouteStore.choice(this) == RouteStore.Choice.AUTO) survey?.get(6, TimeUnit.SECONDS)
+             } catch (_: InterruptedException) {
+                 Thread.currentThread().interrupt()
+                 return
+@@ -6378,14 +6396,14 @@ class NovaVpnService : OperaNativeVpnService() {
+                 LogManager.d("Не удалось проверить сеть. Используем сохранённый порядок транспортов.")
+             }
+             var mode = currentCascadeMode()
+-            var chain = CascadePolicy.transports(mode, AUTO_CHAIN)
++            var chain = cascadeSteps(mode)
+             var position = 0
+             while (true) {
+                 if (isUserStopped || explicitStopRequested || connectGeneration.get() != generation) return
+                 val latest = CascadePolicy.effective(mode, currentCascadeMode())
+                 if (latest != null && latest != mode) {
+                     mode = latest
+-                    chain = CascadePolicy.transports(mode, AUTO_CHAIN)
++                    chain = cascadeSteps(mode)
+                     position = 0
+                 }
+                 if (!isConnectGenerationCurrent(generation)) return
+@@ -6405,10 +6423,13 @@ class NovaVpnService : OperaNativeVpnService() {
+                     position = 0
+                     continue
+                 }
+-                val chip = chain[position++]
++                val step = chain[position++]
++                val chip = step.chip
+                 restrictedStep = mode == WhitelistDetector.Mode.WHITELIST
+                 LocalAppProxyManager.restrictRoute(if (restrictedStep) 0 else null)
+-                RouteStore.update(this, "restricted" to restrictedStep, "gateway" to false, "step" to chip)
++                RouteStore.update(this, "restricted" to restrictedStep, "gateway" to false, "step" to chip,
++                    "attempt" to position, "total" to chain.size, "reason" to null, "failed" to null, "dnsProfile" to null)
++                broadcastState(STATE_CONNECTING)
+                 val skip = autoChainSkipReason(chip, clientData)
+                 if (skip != null) {
+                     RouteStore.update(this, "reason" to skip)
+@@ -6416,12 +6437,19 @@ class NovaVpnService : OperaNativeVpnService() {
+                     continue
+                 }
+                 val region = ConnectionSelectorPolicy.storedValueForChip(chip, clientData.getOperaSubRegionPreference())
+-                LogManager.log("Авто: шаг $position/${chain.size} — ${chip.uppercase()}, не больше ${AUTO_STEP_BUDGET_MS / 1000} с.")
+                 autoStepFailed = false
+                 isRunning = true
+                 val stepGeneration = generation
+-                val deadline = SystemClock.elapsedRealtime() + AUTO_STEP_BUDGET_MS
++                // StormDNS can spend 90 s finding a carrier. Allow two 36 KiB checks
++                // if the first control host fails before any data is transferred.
++                val budget = if (chip == "dns") AUTO_STEP_BUDGET_MS + TunnelHealthProber.DNS_TIMEOUT_MS else AUTO_STEP_BUDGET_MS
++                val deadline = SystemClock.elapsedRealtime() + budget
++                LogManager.log("Авто: шаг $position/${chain.size} — ${chip.uppercase()}, до ${budget / 1000} с.")
+                 val worker = startSafeServiceThread("NovaAuto-$chip") {
++                    if (chip == "dns" && restrictedStep) {
++                        runDnsPhase(clientData, stepGeneration, step.dnsProfileId)
++                        return@startSafeServiceThread
++                    }
+                     if (chip == "turn") {
+                         try { runTurnPhase(clientData, stepGeneration) }
+                         finally { if (isConnectGenerationCurrent(stepGeneration)) autoStepFailed = true }
+@@ -6443,7 +6471,7 @@ class NovaVpnService : OperaNativeVpnService() {
+                 val outcome = superviseAutoStep(stepGeneration, deadline, worker, mode)
+                 if (outcome == AutoStepResult.ABORTED) return
+                 val reason = when {
+-                    stepGeneration == frozenGeneration -> "TLS работает, передача остановилась. Выбран следующий транспорт."
++                    stepGeneration == frozenGeneration -> "После TLS передача остановилась. Переходим к следующему маршруту."
+                     outcome == AutoStepResult.RECLASSIFIED -> "Доступность сети изменилась."
+                     outcome == AutoStepResult.TIMEOUT -> "Транспорт не ответил вовремя."
+                     else -> "Предыдущий транспорт перестал передавать данные."
+@@ -6460,13 +6488,13 @@ class NovaVpnService : OperaNativeVpnService() {
+                 when (outcome) {
+                     AutoStepResult.RECLASSIFIED -> {
+                         mode = CascadePolicy.effective(mode, currentCascadeMode())
+-                        chain = CascadePolicy.transports(mode, AUTO_CHAIN)
++                        chain = cascadeSteps(mode)
+                         position = 0
+                         continue
+                     }
+                     AutoStepResult.ABORTED -> return
+                     AutoStepResult.FAILED -> LogManager.log("Авто: ${chip.uppercase()} не поднялся — следующий режим.")
+-                    AutoStepResult.TIMEOUT -> LogManager.log("Авто: ${chip.uppercase()} не поднялся за ${AUTO_STEP_BUDGET_MS / 1000} с — следующий режим.")
++                    AutoStepResult.TIMEOUT -> LogManager.log("Авто: ${chip.uppercase()} не поднялся за ${budget / 1000} с — следующий режим.")
+                 }
+             }
+             exhausted = true
+@@ -6477,6 +6505,7 @@ class NovaVpnService : OperaNativeVpnService() {
+         }
+         if (exhausted && !isUserStopped && !explicitStopRequested && connectGeneration.get() == generation) {
+             LogManager.log("Авто: ни один режим не поднялся.")
++            RouteStore.update(this, "failed" to true)
+             isRunning = false
+             setCurrentBackend(BACKEND_WARP)
+             broadcastState(STATE_STOPPED)
+@@ -10086,7 +10115,7 @@ class NovaVpnService : OperaNativeVpnService() {
+             isConnectGenerationCurrent(connectGenerationId) &&
+             // Нажатие кнопки важнее текущего кандидата: дожидаться его ответа значит
+             // держать пользователя ещё несколько секунд на узле, который он уже отверг.
+-            !pendingVlessProfileSwitch
++            !pendingVlessProfileSwitch && frozenGeneration != connectGenerationId
+         ) {
+             val remainingMs = deadline - SystemClock.elapsedRealtime()
+             if (remainingMs <= 0L) return false
+@@ -10725,13 +10754,13 @@ class NovaVpnService : OperaNativeVpnService() {
+      * Возвращает `true`, когда заниматься больше нечем — туннель поднят либо нас
+      * отменили снаружи, — и `false`, когда поднять не удалось.
+      */
+-    private fun runDnsPhase(clientData: ClientData, connectGenerationId: Int): Boolean {
++    private fun runDnsPhase(clientData: ClientData, connectGenerationId: Int, profileId: String? = null): Boolean {
+         if (!dnsPhaseActive.compareAndSet(false, true)) {
+             LogManager.log("DNS: фаза уже идёт в этом процессе — второй заход не заводим.")
+             return true
+         }
+         try {
+-            return runDnsPhaseLocked(clientData, connectGenerationId)
++            return runDnsPhaseLocked(clientData, connectGenerationId, profileId)
+         } finally {
+             dnsPhaseActive.set(false)
+         }
+@@ -10750,9 +10779,10 @@ class NovaVpnService : OperaNativeVpnService() {
+      * оператора берутся из свойств текущей подложной сети, а у новой сети
+      * они свои. `null` — подключаться нечем, причина уже в журнале (I4).
+      */
+-    private fun resolveDnsTunnelPlan(): DnsTunnelPlan? {
++    private fun resolveDnsTunnelPlan(profileId: String? = null): DnsTunnelPlan? {
+         val profiles = DnsProfileStore.read(this)
+-        val profile = profiles.active()
++        val profile = if (profileId == null) profiles.active()
++            else profiles.whitelistCandidates().firstOrNull { it.id == profileId }
+         if (profile == null) {
+             // Отказ вслух, а не молча (I4). Причина называется по имени: «нет
+             // профилей» и «профиль есть, но он на чужом движке» лечатся разным.
+@@ -10791,7 +10821,7 @@ class NovaVpnService : OperaNativeVpnService() {
+         return DnsTunnelPlan(profile, endpoint, resolvers)
+     }
+ 
+-    private fun runDnsPhaseLocked(clientData: ClientData, connectGenerationId: Int): Boolean {
++    private fun runDnsPhaseLocked(clientData: ClientData, connectGenerationId: Int, profileId: String?): Boolean {
+         // Сверка адреса своего сервера — фоном: эта попытка идёт с тем, что уже
+         // известно, а переезд подхватит следующая (лента живёт в файле, общем
+         // для процессов).
+@@ -10805,8 +10835,10 @@ class NovaVpnService : OperaNativeVpnService() {
+         // он выставляет её заново по своим правилам.
+         setTelegramTransparentProxyConfigCompat(enabled = false, profile = "off")
+         LogManager.log("DNS: обходы для Telegram (WSS-ретрансляция) на паузе на время режима DNS.")
+-        val plan = resolveDnsTunnelPlan() ?: return false
++        val plan = resolveDnsTunnelPlan(profileId) ?: return false
+         val profile = plan.profile
++        if (restrictedStep) RouteStore.update(this, "dnsProfile" to profile.name,
++            "reason" to "Проверяем DNS-профиль и передачу 36 КБ.")
+         val endpoint = plan.endpoint
+         val resolvers = plan.resolvers
+ 
+@@ -10822,7 +10854,7 @@ class NovaVpnService : OperaNativeVpnService() {
+         val socksPort = startDnsEngine(plan, connectGenerationId)
+         if (socksPort == 0) return false
+         dnsSocksPort = socksPort
+-        if (!hasLocalSocksConnectivity(socksPort, connectGenerationId)) {
++        if (!verifyDnsRoute(socksPort, connectGenerationId)) {
+             stopDnsTunnelQuietly()
+             return false
+         }
+@@ -10853,6 +10885,8 @@ class NovaVpnService : OperaNativeVpnService() {
+             stopDnsTunnelQuietly()
+             return true
+         }
++        dnsRouteProfileId = profile.id.takeIf { profileId != null }
++        if (restrictedStep) RouteStore.update(this, "reason" to null)
+         markSuccessfulTunnelProbe()
+         broadcastState(STATE_CONNECTED)
+         LogManager.log(
+@@ -10921,7 +10955,7 @@ class NovaVpnService : OperaNativeVpnService() {
+         }
+         try {
+             LogManager.log("DNS: смена сети — перезапускаем движок на порту $port, VPN-интерфейс не трогаем.")
+-            val plan = resolveDnsTunnelPlan() ?: return false
++            val plan = resolveDnsTunnelPlan(dnsRouteProfileId) ?: return false
+             stopDnsTunnelQuietly()
+             invalidateHealthProbe()
+             val restarted = startDnsEngine(plan, connectGenerationId, preferredPort = port)
+@@ -10935,7 +10969,7 @@ class NovaVpnService : OperaNativeVpnService() {
+                 return false
+             }
+             dnsSocksPort = port
+-            if (!hasLocalSocksConnectivity(port, connectGenerationId)) {
++            if (!verifyDnsRoute(port, connectGenerationId)) {
+                 stopDnsTunnelQuietly()
+                 return false
+             }
+@@ -10949,6 +10983,20 @@ class NovaVpnService : OperaNativeVpnService() {
+         }
+     }
+ 
++    private fun verifyDnsRoute(port: Int, generation: Int): Boolean {
++        val first = payloadProbe(socksPort = port, generation = generation) ?: return false
++        return when (first.status) {
++            TunnelHealthProber.Status.HEALTHY -> true
++            TunnelHealthProber.Status.TIMEOUT, TunnelHealthProber.Status.NETWORK_ERROR,
++            TunnelHealthProber.Status.BAD_RESPONSE -> {
++                if (isUserStopped || !isConnectGenerationCurrent(generation)) return false
++                invalidateHealthProbe() // advances to the other control host
++                hasLocalSocksConnectivity(port, generation)
++            }
++            else -> false
++        }
++    }
++
+     /** Shares the timed payload receipt with other service watchdogs. */
+     private fun startDnsTunnelHeartbeat(connectGenerationId: Int) {
+         startSafeServiceThread("NovaDnsHeartbeat") {
+diff --git a/app/src/main/java/com/example/nova/RouteDashboard.kt b/app/src/main/java/com/example/nova/RouteDashboard.kt
+index 7efb8a1b26d7ec8682163f0c0491f83c4fe3ac7d..07ca2990707313991ce58d40bcc1244bf1e2bd45 100644
+--- a/app/src/main/java/com/example/nova/RouteDashboard.kt
++++ b/app/src/main/java/com/example/nova/RouteDashboard.kt
+@@ -40,6 +40,8 @@ internal class RouteDashboard(
+     private val status = label(15)
+     private val route = label(26, true)
+     private val probe = label(14)
++    private val reason = label(14)
++    private val whiteTile = button("Белые списки")
+     private val action = button("")
+     private val mode = button("")
+     private val inspect = button("Диагностика сети")
+@@ -71,6 +73,29 @@ internal class RouteDashboard(
+     private fun row(parent: LinearLayout, child: View, margin: Int = 10) {
+         parent.addView(child, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(margin) })
+     }
++    private fun tile(title: String, description: String, click: () -> Unit) =
++        button("$title\n$description").apply {
++            minHeight = dp(76)
++            gravity = Gravity.CENTER_VERTICAL or Gravity.START
++            setPadding(dp(16), dp(12), dp(16), dp(12))
++            setOnClickListener { click() }
++        }
++
++    private fun tilePair(first: View, second: View) {
++        val group = LinearLayout(activity)
++        if (activity.resources.configuration.screenWidthDp < 360 ||
++            activity.resources.configuration.fontScale > 1.15f) {
++            group.orientation = LinearLayout.VERTICAL
++            row(group, first, 0)
++            row(group, second, 8)
++        } else {
++            group.orientation = LinearLayout.HORIZONTAL
++            group.addView(first, LinearLayout.LayoutParams(0, -1, 1f).apply { marginEnd = dp(8) })
++            group.addView(second, LinearLayout.LayoutParams(0, -1, 1f))
++        }
++        row(page, group, 8)
++    }
++
+     init {
+         val frame = FrameLayout(activity)
+         root.addView(frame)
+@@ -89,7 +114,7 @@ internal class RouteDashboard(
+             orientation = LinearLayout.VERTICAL; background = shape(surface)
+             setPadding(dp(20),dp(18),dp(20),dp(18))
+         }
+-        row(page,card,18); row(card,status,0); row(card,route,6); row(card,probe,8)
++        row(page,card,18); row(card,status,0); row(card,route,6); row(card,probe,8); row(card,reason,8)
+         row(page,action,14); action.minHeight = dp(64)
+         action.setOnClickListener {
+             it.animate().scaleX(.98f).scaleY(.98f).setDuration(80).withEndAction {
+@@ -97,62 +122,112 @@ internal class RouteDashboard(
+             }.start()
+             connect()
+         }
+-        row(page,button("Читать без VPN • локальный прокси").apply { setOnClickListener {
+-            activity.startActivity(Intent(activity, ReaderActivity::class.java))
+-        } })
++        whiteTile.minHeight = dp(68)
++        whiteTile.setOnClickListener {
++            val wasRunning = sessionIsRunning()
++            val changed = chooseMode(RouteStore.Choice.WHITELIST)
++            if (!wasRunning) connect()
++            else if (changed) SessionReapply.applyToLiveSession(activity, data)
++            else connect()
++            render()
++        }
++        row(page, whiteTile)
+         row(page,mode); mode.setOnClickListener { selectMode() }
+-        row(page,button("Настроить CDN или TURN").apply { setOnClickListener { wizard() } })
+-        row(page,inspect); inspect.setOnClickListener { expanded = !expanded; render() }
+-        row(page,details); details.setTextIsSelectable(true)
+-        row(page,button("Раздача на ПК").apply { setOnClickListener {
++        row(page, label(17, true).apply { text = "Маршруты и инструменты" }, 20)
++        tilePair(tile("Профили DNS", "Импорт и порядок") {
++            activity.startActivity(Intent(activity, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_DNS_PROFILES, true))
++        }, tile("CDN и TURN", "Свои профили") { wizard() })
++        tilePair(tile("Без VPN", "Читалка и SOCKS5") {
++            activity.startActivity(Intent(activity, ReaderActivity::class.java))
++        }, tile("Раздача на ПК", "Прокси и PAC") {
+             activity.startActivity(Intent(activity, LocalProxyActivity::class.java))
+-        } })
+-        row(page,button("Все транспорты и настройки").apply { setOnClickListener { advanced() } })
++        })
++        tilePair(inspect.apply { setOnClickListener { expanded = !expanded; render() } },
++            tile("Все транспорты", "Расширенные настройки") { advanced() })
++        row(page,details); details.setTextIsSelectable(true)
+         render()
+     }
+     fun resume() { pause(); handler.post(task) }
+     fun pause() { handler.removeCallbacks(task) }
+     private val choices get() = arrayOf("Авто (умный)", "Только БС", "Бесплатный каскад")
++    private fun sessionIsRunning() = SessionReapply.isSessionLikelyActive(activity, data) ||
++        data.getServiceState() == NovaVpnService.STATE_CONNECTING
++
++    private fun chooseMode(choice: RouteStore.Choice): Boolean {
++        val changed = data.getExitRegionPreference() != "auto" ||
++            RouteStore.choice(activity) != choice || data.isImportedWarpOnlyModeEnabled()
++        if (!changed) return false
++        RouteStore.choose(activity, choice)
++        data.setExitRegionPreference("auto")
++        data.setImportedWarpOnlyModeEnabled(false)
++        refreshSelection()
++        return true
++    }
++
+     private fun selectMode() {
+         val selected = if (data.getExitRegionPreference() == "auto") RouteStore.choice(activity).ordinal else -1
+         AlertDialog.Builder(activity).setTitle("Режим подключения").setSingleChoiceItems(choices,selected) { dlg, i ->
+-            val choice = RouteStore.Choice.values()[i]
+-            val changed = choice.ordinal != selected || data.isImportedWarpOnlyModeEnabled()
+-            RouteStore.choose(activity, choice)
+-            data.setExitRegionPreference("auto")
+-            data.setImportedWarpOnlyModeEnabled(false)
+-            refreshSelection()
+-            if (changed && SessionReapply.isSessionLikelyActive(activity, data)) SessionReapply.applyToLiveSession(activity,data)
+-            dlg.dismiss(); render()
++            if (chooseMode(RouteStore.Choice.values()[i]) && sessionIsRunning()) {
++                SessionReapply.applyToLiveSession(activity, data)
++            }
++            dlg.dismiss()
++            render()
+         }.setNegativeButton("Закрыть",null).show()
+     }
++
+     private fun render() {
+         val live = RouteStore.snapshot(activity)
+         val state = data.getServiceState()
+         val active = state == NovaVpnService.STATE_CONNECTED
+         val pending = state == NovaVpnService.STATE_CONNECTING
+-        val restricted = live.optBoolean("restricted") && (active || pending)
++        val whiteSelected = data.getExitRegionPreference() == "auto" && RouteStore.choice(activity) == RouteStore.Choice.WHITELIST
++        val restricted = (live.optBoolean("restricted") || pending && whiteSelected) && (active || pending)
++        val failed = !active && !pending && live.optBoolean("failed")
+         val frozen = live.optString("probe") == "TSPU_FREEZE_DETECTED" ||
+             (!active && System.currentTimeMillis() - live.optLong("lastFreeze") in 0..30_000L)
+         val accent = when { frozen -> red; restricted -> amber; active -> green; else -> muted }
+-        status.text = when { frozen -> "Передача остановилась"; active && restricted -> "Белый список • подключено"
++        status.text = when { failed -> "Подключение не удалось"; frozen -> "Передача остановилась"; active && restricted -> "Белый список • подключено"
+             active -> "VPN подключён"; pending && restricted -> "Белый список • подключение"; pending -> "Подключение"; else -> "VPN выключен" }
+-        status.setTextColor(accent)
++        status.setTextColor(if (failed) red else accent)
+         val step = when (live.optString("step")) { "ru-cdn" -> "RU CDN (XHTTP)"; "turn" -> "WebRTC / TURN"; "dns" -> "DNS-туннель"; else -> "" }
+         route.text = when { active -> data.getServiceTransport().ifBlank { data.getServiceBackend() }
+-            pending && step.isNotBlank() && restricted -> step; pending -> "Выбор транспорта"; else -> "Нет активного маршрута" }
++            pending && step.isNotBlank() && restricted -> step
++            pending -> "Выбор транспорта"
++            else -> "Нет активного маршрута" }
+         probe.text = if ((active || pending) && live.has("probe")) buildString {
+             append("Проба • ").append(live.optInt("bytes")).append(" Б")
+             if (live.has("first")) append("  /  первый байт ").append(live.optLong("first")).append(" мс")
+             if (live.optString("probe") != "HEALTHY") append("  /  не пройдена")
+-        } else "Ожидаем сквозную пробу"
++        } else if (pending) "Проверяем передачу данных…" else ""
++        probe.visibility = if (probe.text.isEmpty()) View.GONE else View.VISIBLE
++        reason.text = when {
++            failed && live.optBoolean("restricted") ->
++                "Маршруты исчерпаны. Проверьте другой DNS-профиль или добавьте свой CDN / TURN."
++            failed -> live.optString("reason")
++            restricted -> listOfNotNull(
++                live.optInt("attempt").takeIf { it > 0 && pending }?.let { "Попытка $it из ${live.optInt("total")}" },
++                live.optString("dnsProfile").ifBlank { null },
++                live.optString("reason").ifBlank { null }
++            ).joinToString(" • ")
++            else -> ""
++        }
++        reason.visibility = if (reason.text.isEmpty()) View.GONE else View.VISIBLE
++        whiteTile.text = when {
++            whiteSelected && pending -> "Белые списки\nОстановить подключение"
++            whiteSelected && active -> "Белые списки\nОтключить VPN"
++            active || pending -> "Белые списки\nПереключить маршрут"
++            else -> "Белые списки\nПодключиться"
++        }
++        whiteTile.isEnabled = available()
+         action.text = when { active -> "Отключить VPN"; pending -> "Остановить подключение"; else -> "Подключить VPN" }
+         action.isEnabled = available()
+-        val key = "$active/$restricted/$frozen"
++        val key = "$active/$restricted/$frozen/$whiteSelected"
+         if (key != styleKey) {
+             styleKey = key
+             action.background = background(when { frozen -> red; restricted -> amber; else -> green })
+             action.setTextColor(ink)
++            whiteTile.background = background(if (whiteSelected || restricted) amber else Color.rgb(70, 53, 26))
++            whiteTile.setTextColor(if (whiteSelected || restricted) ink else Color.WHITE)
+         }
+         mode.text = if (data.getExitRegionPreference() == "auto") "Режим • " + choices[RouteStore.choice(activity).ordinal] else "Режим • ручной выбор"
+         details.visibility = if (expanded) View.VISIBLE else View.GONE
+diff --git a/app/src/main/java/com/example/nova/SettingsActivity.kt b/app/src/main/java/com/example/nova/SettingsActivity.kt
+index 040e8ee3b6d7d9d75594aa54efd01658b3a57333..3eddfba8509e02044e84df87ca3690367c63f157 100644
+--- a/app/src/main/java/com/example/nova/SettingsActivity.kt
++++ b/app/src/main/java/com/example/nova/SettingsActivity.kt
+@@ -91,6 +91,10 @@ import kotlinx.coroutines.withContext
+ 
+ 
+ class SettingsActivity : AppCompatActivity() {
++    companion object {
++        internal const val EXTRA_OPEN_DNS_PROFILES = "open_dns_profiles"
++    }
++
+ 
+ 
+ 
+@@ -380,6 +384,9 @@ class SettingsActivity : AppCompatActivity() {
+ 
+         NovaFontHelper.apply(findViewById(android.R.id.content))
+         appliedAppearanceSignature = appearanceSignature()
++        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_OPEN_DNS_PROFILES, false)) {
++            window.decorView.post { if (!isFinishing && !isDestroyed) showDnsProfilesDialog() }
++        }
+ 
+         
+ 
+@@ -3127,7 +3134,7 @@ class SettingsActivity : AppCompatActivity() {
+             // Причина всегда названа: выключенный пункт без объяснения — это
+             // тупик, из которого человеку некуда идти (I4).
+             val note = when {
+-                !selectable -> "выключен, пока есть свои профили"
++                !selectable && profile.usable -> "запасной профиль в каскаде «Белые списки»"
+                 profile.blockedReason.isNotEmpty() -> profile.blockedReason
+                 profile.resolvers.isNotEmpty() -> "${profile.domain}, своих адресов ${profile.resolvers.size}"
+                 else -> profile.domain
+@@ -3276,7 +3283,7 @@ class SettingsActivity : AppCompatActivity() {
+         render()
+ 
+         val dialog = android.app.AlertDialog.Builder(this)
+-            .setTitle("Профили для White")
++            .setTitle("Профили DNS")
+             .setView(scroll)
+             .setPositiveButton("Готово", null)
+             .showNova()
+diff --git a/app/src/main/java/com/example/nova/TunnelHealthProber.kt b/app/src/main/java/com/example/nova/TunnelHealthProber.kt
+index ff58d70ef9a4568f6ec1c182d2f48d938aa14e4e..fec568e7d283c574615cb3f620306e64c2ace71e 100644
+--- a/app/src/main/java/com/example/nova/TunnelHealthProber.kt
++++ b/app/src/main/java/com/example/nova/TunnelHealthProber.kt
+@@ -31,6 +31,7 @@ internal class TunnelHealthProber(
+         )
+         val controlHosts = controlSources.map { java.net.URI(it).host }
+         const val SIZE = 36 * 1024
++        const val DNS_TIMEOUT_MS = 22_000L
+         private val deadlines = java.util.concurrent.ScheduledThreadPoolExecutor(1) { job ->
+             Thread(job, "NovaProbeDeadline").apply { isDaemon = true }
+         }.apply { removeOnCancelPolicy = true }
+@@ -43,7 +44,8 @@ internal class TunnelHealthProber(
+             .retryOnConnectionFailure(false).build()
+     }
+ 
+-    internal inner class Flight(client: OkHttpClient, url: String) {
++    internal inner class Flight(client: OkHttpClient, url: String, private val slowDns: Boolean) {
++        private val flightTimeout = if (slowDns) DNS_TIMEOUT_MS else timeoutMs
+         private val start = now()
+         private val done = CountDownLatch(1)
+         private var deadline: java.util.concurrent.ScheduledFuture<*>? = null
+@@ -58,7 +60,7 @@ internal class TunnelHealthProber(
+         @Volatile var finishedAt = 0L
+             private set
+         private val call = client.newBuilder()
+-            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
++            .callTimeout(flightTimeout, TimeUnit.MILLISECONDS)
+             .eventListener(object : EventListener() {
+                 override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+                     if (handshake != null) tlsAt = now()
+@@ -70,8 +72,13 @@ internal class TunnelHealthProber(
+ 
+         private fun timedOut(): Status {
+             if (tlsAt < 0) return Status.TIMEOUT
+-            return if (now() - maxOf(tlsAt, lastProgress) >= minOf(1_000L, timeoutMs / 2))
+-                Status.TSPU_FREEZE_DETECTED else Status.SLOW
++            val idle = now() - maxOf(tlsAt, lastProgress)
++            if (slowDns) {
++                // A slow DNS carrier can spend seconds waiting for the first byte.
++                if (count == 0) return Status.TIMEOUT
++                return if (count >= 15 * 1024 && idle >= 5_000) Status.TSPU_FREEZE_DETECTED else Status.SLOW
++            }
++            return if (idle >= minOf(1_000L, flightTimeout / 2)) Status.TSPU_FREEZE_DETECTED else Status.SLOW
+         }
+ 
+         @Synchronized private fun finish(status: Status): Result {
+@@ -88,10 +95,10 @@ internal class TunnelHealthProber(
+             deadline = deadlines.schedule({
+                 finish(timedOut())
+                 call.cancel()
+-            }, (start + timeoutMs - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
++            }, (start + flightTimeout - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+             call.enqueue(object : Callback {
+                 override fun onFailure(call: Call, e: IOException) {
+-                    finish(if (e is InterruptedIOException || now() - start >= timeoutMs) timedOut() else Status.NETWORK_ERROR)
++                    finish(if (e is InterruptedIOException || now() - start >= flightTimeout) timedOut() else Status.NETWORK_ERROR)
+                 }
+ 
+                 override fun onResponse(call: Call, response: Response) {
+@@ -109,7 +116,7 @@ internal class TunnelHealthProber(
+                         try {
+                             val input = body.byteStream()
+                             while (count < SIZE && result == null) {
+-                                if (now() - start >= timeoutMs) {
++                                if (now() - start >= flightTimeout) {
+                                     finish(timedOut())
+                                     return
+                                 }
+@@ -125,7 +132,7 @@ internal class TunnelHealthProber(
+                             }
+                             val hash = digest.digest().joinToString("") { b -> "%02x".format(b) }
+                             finish(when {
+-                                now() - start >= timeoutMs -> Status.SLOW
++                                now() - start >= flightTimeout -> Status.SLOW
+                                 hash == expectedHash -> Status.HEALTHY
+                                 else -> Status.BAD_RESPONSE
+                             })
+@@ -142,7 +149,7 @@ internal class TunnelHealthProber(
+         /** Also bounds the caller when an Android DNS lookup outlives OkHttp cancellation. */
+         fun await(): Result {
+             try {
+-                done.await((start + timeoutMs - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
++                done.await((start + flightTimeout - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+             } catch (_: InterruptedException) {
+                 Thread.currentThread().interrupt()
+                 return Result(Status.CANCELLED, 0, null, 0)
+@@ -164,7 +171,7 @@ internal class TunnelHealthProber(
+     private var activeKey: Any? = null
+     private var source = 0
+ 
+-    @Synchronized fun request(key: Any, client: OkHttpClient): Flight {
++    @Synchronized fun request(key: Any, client: OkHttpClient, slowDns: Boolean = false): Flight {
+         val previous = active
+         if (previous != null && key == activeKey) {
+             val value = previous.result ?: return previous
+@@ -176,7 +183,7 @@ internal class TunnelHealthProber(
+         }
+         previous?.cancel()
+         activeKey = key
+-        return Flight(client, sources[source]).also { active = it; it.start() }
++        return Flight(client, sources[source], slowDns).also { active = it; it.start() }
+     }
+ 
+     @Synchronized fun owns(flight: Flight) = active === flight
+diff --git a/app/src/main/java/com/example/nova/WhitelistDetector.kt b/app/src/main/java/com/example/nova/WhitelistDetector.kt
+index 2f073d3eca80b0c92ef98e1c58997efb83545e18..eb937650eed02d81a97716ffbd29d78d27b1bafb 100644
+--- a/app/src/main/java/com/example/nova/WhitelistDetector.kt
++++ b/app/src/main/java/com/example/nova/WhitelistDetector.kt
+@@ -6,7 +6,6 @@ import okhttp3.Callback
+ import okhttp3.Dispatcher
+ import okhttp3.Dns
+ import okhttp3.EventListener
+-import okhttp3.Handshake
+ import okhttp3.OkHttpClient
+ import okhttp3.Request
+ import okhttp3.Response
+@@ -48,8 +47,8 @@ internal class WhitelistDetector {
+             val domesticOk = readings.count { it.target.domestic && it.outcome == Outcome.TLS_OK }
+             val mode = when {
+                 externalOk >= 2 -> Mode.NORMAL
+-                domesticOk >= 2 && external.size >= 2 &&
+-                    external.all { it.outcome == Outcome.TIMEOUT || it.outcome == Outcome.DROPPED } -> Mode.WHITELIST
++                domesticOk >= 2 && external.size >= 2 && externalOk == 0 &&
++                    external.count { it.outcome == Outcome.TIMEOUT || it.outcome == Outcome.DROPPED } >= 2 -> Mode.WHITELIST
+                 else -> Mode.INCONCLUSIVE
+             }
+             return Survey(mode, readings)
+@@ -97,16 +96,11 @@ internal class WhitelistDetector {
+                     override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                         connecting.set(true)
+                     }
+-                    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+-                        if (handshake != null) {
+-                            answer.compareAndSet(null, Outcome.TLS_OK)
+-                            call.cancel()
+-                        }
+-                    }
+                 }).build().newCall(Request.Builder().url("https://${target.host}/").head().build())
+                 call.enqueue(object : Callback {
+                     override fun onResponse(call: Call, response: Response) {
+                         response.close()
++                        answer.compareAndSet(null, Outcome.TLS_OK)
+                         done.countDown()
+                     }
+                     override fun onFailure(call: Call, e: IOException) {
+diff --git a/app/src/test/java/com/example/nova/DnsProfileStoreTest.kt b/app/src/test/java/com/example/nova/DnsProfileStoreTest.kt
+index 7cff82fb2000e164d9bdb4256f7c60349199c714..b192ebca9ae8462531422d7df4509cde6fb34b9e 100644
+--- a/app/src/test/java/com/example/nova/DnsProfileStoreTest.kt
++++ b/app/src/test/java/com/example/nova/DnsProfileStoreTest.kt
+@@ -24,6 +24,17 @@ class DnsProfileStoreTest {
+      * встроенный — запасной выход на чужой сервер, и держать на нём человека,
+      * у которого есть собственный, незачем.
+      */
++    @Test
++    fun `whitelist skips invalid profiles and keeps the built-in profile last`() {
++        val first = own("first")
++        val unusable = own("invalid", key = "")
++        val second = own("second")
++        val builtIn = own("default").copy(builtIn = true)
++        val candidates = DnsProfileList(listOf(builtIn, first, unusable, second))
++        assertEquals(first, candidates.active())
++        assertEquals(listOf(first, second, builtIn), candidates.whitelistCandidates())
++    }
++
+     @Test
+     fun `the built-in profile switches off as soon as an imported one exists`() {
+         val empty = DnsProfileStore.withBuiltIn(DnsProfileList())
+diff --git a/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt b/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt
+index 3fb00cb9aa55c892d4419dd220d05b6117f874a6..d01e43bccea61e5358070ab70683668ccea2bb25 100644
+--- a/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt
++++ b/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt
+@@ -57,6 +57,14 @@ class TunnelHealthProberTest {
+         assertTrue(result.durationMs < 2500)
+     }
+ 
++    @Test fun dnsAllowsVerifiedPayloadThatNeedsMoreThanFiveSeconds() {
++        server.enqueue(response().throttleBody(8192, 1350, TimeUnit.MILLISECONDS))
++        val result = probe().request("slow-dns", client, slowDns = true).await()
++        assertEquals(TunnelHealthProber.Status.HEALTHY, result.status)
++        assertEquals(TunnelHealthProber.SIZE, result.bytes)
++        assertTrue(result.durationMs >= 5000)
++    }
++
+     @Test fun continuousSlowTransferIsReportedSeparately() {
+         server.enqueue(response().throttleBody(2048, 180, TimeUnit.MILLISECONDS))
+         val result = probe(1500).request("route", client).await()
+@@ -133,6 +141,6 @@ class TunnelHealthProberTest {
+         assertNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+         probe.invalidate()
+         assertEquals(TunnelHealthProber.Status.CANCELLED, old.await().status)
+-        assertEquals(TunnelHealthProber.Status.HEALTHY, probe.request("wifi", client).await().status)
++        assertEquals(TunnelHealthProber.Status.HEALTHY, probe.request("wifi", client.newBuilder().connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS)).build()).await().status)
+     }
+ }
+diff --git a/app/src/test/java/com/example/nova/WhitelistDetectorTest.kt b/app/src/test/java/com/example/nova/WhitelistDetectorTest.kt
+index a4d9697760de3ea3bb5657bae7eeb688a05224ed..f6e2360e539c078a95162af267d4c39320175a9e 100644
+--- a/app/src/test/java/com/example/nova/WhitelistDetectorTest.kt
++++ b/app/src/test/java/com/example/nova/WhitelistDetectorTest.kt
+@@ -16,6 +16,11 @@ class WhitelistDetectorTest {
+     @Test fun workingRuAndExternalDrops() {
+         assertEquals(Mode.WHITELIST, mode(List(2) { Outcome.TLS_OK }, listOf(Outcome.DROPPED, Outcome.TIMEOUT)))
+     }
++    @Test fun twoDropsStillDetectWhitelistWhenThirdHostFailsDns() {
++        val domestic = List(3) { Outcome.TLS_OK }
++        assertEquals(Mode.WHITELIST, mode(domestic, listOf(Outcome.DROPPED, Outcome.TIMEOUT, Outcome.DNS_ERROR)))
++        assertEquals(Mode.INCONCLUSIVE, mode(domestic, listOf(Outcome.DROPPED, Outcome.TIMEOUT, Outcome.TLS_OK)))
++    }
+     @Test fun dnsCertificateAndOfflineAreInconclusive() {
+         for (error in listOf(Outcome.DNS_ERROR, Outcome.TLS_ERROR, Outcome.REFUSED, Outcome.UNAVAILABLE)) {
+             assertEquals(Mode.INCONCLUSIVE, mode(List(3) { Outcome.TLS_OK }, listOf(Outcome.TIMEOUT, error)))
+diff --git a/docs/community-build.md b/docs/community-build.md
+index 4fec107900d49021eb823f21284a0097e91b1caa..6aa4de7f0e73554a35cb92ae9d86a669ea9a2fdb 100644
+--- a/docs/community-build.md
++++ b/docs/community-build.md
+@@ -1,6 +1,6 @@
+ # Nova Android Community 1.35.2
+ 
+-Версия community.2 предназначена для Android 7.0 и выше на ARM64 и ARMv7. Идентификатор приложения `com.brent.nova.community`. Установленную официальную Nova можно оставить на устройстве.
++Версия community.3 предназначена для Android 7.0 и выше на ARM64 и ARMv7. Идентификатор приложения `com.brent.nova.community`. Установленную официальную Nova можно оставить на устройстве.
+ 
+ ## Режим без системного VPN
+ 
+@@ -10,6 +10,12 @@
+ * Для выхода через встроенный DNS-профиль нажмите «Запустить DNS-прокси». Когда появится порт, выберите «Через DNS-прокси Nova» в читалке либо введите адрес 127.0.0.1 и показанный порт в настройках SOCKS5 нужного приложения. Для Telegram можно нажать «Настроить Telegram» и подтвердить параметры в клиенте. Если клиент поддерживает разрешение имён через прокси, включите его. Прокси доступен приложениям на самом телефоне и работает после сворачивания Nova, пока пользователь его не остановит.
+ * Проверьте загрузку нужного сайта через этот маршрут. Появление локального порта означает готовность слушателя. Итоговая доступность зависит от сети и сервера встроенного профиля. При смене сети запустите прокси заново. Для остановки есть кнопки в Nova и в уведомлении.
+ 
++## Белые списки
++
++Плитка «Белые списки» выбирает соответствующий режим и запускает VPN. Каскад пробует настроенные профили RU CDN и TURN, затем доступные DNS-профили. Свои DNS-профили проверяются в порядке списка, встроенный профиль Nova используется последним. Плитка «Профили DNS» открывает существующий экран импорта профилей и резолверов.
++
++VPN считается подключённым, когда через выбранный маршрут переданы 36 КБ с ожидаемой контрольной суммой. DNS-маршруту даётся до 22 секунд на передачу. Если первый контрольный сервер недоступен, Nova проверяет второе зеркало. Диагностика показывает состояние сети и причины переключения. Работоспособность встроенного сервера в конкретной мобильной сети зависит от оператора.
++
+ ## Подключение
+ 
+ На главном экране выберите режим и нажмите «Подключить VPN». В режиме «Авто» приложение проверяет доступность российских и внешних узлов. Пункт «Настроить CDN или TURN» принимает параметры вашего CDN и VLESS-сервера либо HTTPS-адрес и токен совместимого сервера сигнализации из `nova-turn/`. Обычная ссылка на звонок не содержит этих параметров. DNS-профили добавляются в прежнем экране настроек. Сервера для этих профилей в поставку не входят.
