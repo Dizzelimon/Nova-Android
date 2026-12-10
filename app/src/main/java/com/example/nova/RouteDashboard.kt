@@ -40,6 +40,8 @@ internal class RouteDashboard(
     private val status = label(15)
     private val route = label(26, true)
     private val probe = label(14)
+    private val reason = label(14)
+    private val whiteTile = button("Белые списки")
     private val action = button("")
     private val mode = button("")
     private val inspect = button("Диагностика сети")
@@ -71,6 +73,29 @@ internal class RouteDashboard(
     private fun row(parent: LinearLayout, child: View, margin: Int = 10) {
         parent.addView(child, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(margin) })
     }
+    private fun tile(title: String, description: String, click: () -> Unit) =
+        button("$title\n$description").apply {
+            minHeight = dp(76)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setOnClickListener { click() }
+        }
+
+    private fun tilePair(first: View, second: View) {
+        val group = LinearLayout(activity)
+        if (activity.resources.configuration.screenWidthDp < 360 ||
+            activity.resources.configuration.fontScale > 1.15f) {
+            group.orientation = LinearLayout.VERTICAL
+            row(group, first, 0)
+            row(group, second, 8)
+        } else {
+            group.orientation = LinearLayout.HORIZONTAL
+            group.addView(first, LinearLayout.LayoutParams(0, -1, 1f).apply { marginEnd = dp(8) })
+            group.addView(second, LinearLayout.LayoutParams(0, -1, 1f))
+        }
+        row(page, group, 8)
+    }
+
     init {
         val frame = FrameLayout(activity)
         root.addView(frame)
@@ -89,7 +114,7 @@ internal class RouteDashboard(
             orientation = LinearLayout.VERTICAL; background = shape(surface)
             setPadding(dp(20),dp(18),dp(20),dp(18))
         }
-        row(page,card,18); row(card,status,0); row(card,route,6); row(card,probe,8)
+        row(page,card,18); row(card,status,0); row(card,route,6); row(card,probe,8); row(card,reason,8)
         row(page,action,14); action.minHeight = dp(64)
         action.setOnClickListener {
             it.animate().scaleX(.98f).scaleY(.98f).setDuration(80).withEndAction {
@@ -97,62 +122,112 @@ internal class RouteDashboard(
             }.start()
             connect()
         }
-        row(page,button("Читать без VPN • локальный прокси").apply { setOnClickListener {
-            activity.startActivity(Intent(activity, ReaderActivity::class.java))
-        } })
+        whiteTile.minHeight = dp(68)
+        whiteTile.setOnClickListener {
+            val wasRunning = sessionIsRunning()
+            val changed = chooseMode(RouteStore.Choice.WHITELIST)
+            if (!wasRunning) connect()
+            else if (changed) SessionReapply.applyToLiveSession(activity, data)
+            else connect()
+            render()
+        }
+        row(page, whiteTile)
         row(page,mode); mode.setOnClickListener { selectMode() }
-        row(page,button("Настроить CDN или TURN").apply { setOnClickListener { wizard() } })
-        row(page,inspect); inspect.setOnClickListener { expanded = !expanded; render() }
-        row(page,details); details.setTextIsSelectable(true)
-        row(page,button("Раздача на ПК").apply { setOnClickListener {
+        row(page, label(17, true).apply { text = "Маршруты и инструменты" }, 20)
+        tilePair(tile("Профили DNS", "Импорт и порядок") {
+            activity.startActivity(Intent(activity, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_DNS_PROFILES, true))
+        }, tile("CDN и TURN", "Свои профили") { wizard() })
+        tilePair(tile("Без VPN", "Читалка и SOCKS5") {
+            activity.startActivity(Intent(activity, ReaderActivity::class.java))
+        }, tile("Раздача на ПК", "Прокси и PAC") {
             activity.startActivity(Intent(activity, LocalProxyActivity::class.java))
-        } })
-        row(page,button("Все транспорты и настройки").apply { setOnClickListener { advanced() } })
+        })
+        tilePair(inspect.apply { setOnClickListener { expanded = !expanded; render() } },
+            tile("Все транспорты", "Расширенные настройки") { advanced() })
+        row(page,details); details.setTextIsSelectable(true)
         render()
     }
     fun resume() { pause(); handler.post(task) }
     fun pause() { handler.removeCallbacks(task) }
     private val choices get() = arrayOf("Авто (умный)", "Только БС", "Бесплатный каскад")
+    private fun sessionIsRunning() = SessionReapply.isSessionLikelyActive(activity, data) ||
+        data.getServiceState() == NovaVpnService.STATE_CONNECTING
+
+    private fun chooseMode(choice: RouteStore.Choice): Boolean {
+        val changed = data.getExitRegionPreference() != "auto" ||
+            RouteStore.choice(activity) != choice || data.isImportedWarpOnlyModeEnabled()
+        if (!changed) return false
+        RouteStore.choose(activity, choice)
+        data.setExitRegionPreference("auto")
+        data.setImportedWarpOnlyModeEnabled(false)
+        refreshSelection()
+        return true
+    }
+
     private fun selectMode() {
         val selected = if (data.getExitRegionPreference() == "auto") RouteStore.choice(activity).ordinal else -1
         AlertDialog.Builder(activity).setTitle("Режим подключения").setSingleChoiceItems(choices,selected) { dlg, i ->
-            val choice = RouteStore.Choice.values()[i]
-            val changed = choice.ordinal != selected || data.isImportedWarpOnlyModeEnabled()
-            RouteStore.choose(activity, choice)
-            data.setExitRegionPreference("auto")
-            data.setImportedWarpOnlyModeEnabled(false)
-            refreshSelection()
-            if (changed && SessionReapply.isSessionLikelyActive(activity, data)) SessionReapply.applyToLiveSession(activity,data)
-            dlg.dismiss(); render()
+            if (chooseMode(RouteStore.Choice.values()[i]) && sessionIsRunning()) {
+                SessionReapply.applyToLiveSession(activity, data)
+            }
+            dlg.dismiss()
+            render()
         }.setNegativeButton("Закрыть",null).show()
     }
+
     private fun render() {
         val live = RouteStore.snapshot(activity)
         val state = data.getServiceState()
         val active = state == NovaVpnService.STATE_CONNECTED
         val pending = state == NovaVpnService.STATE_CONNECTING
-        val restricted = live.optBoolean("restricted") && (active || pending)
+        val whiteSelected = data.getExitRegionPreference() == "auto" && RouteStore.choice(activity) == RouteStore.Choice.WHITELIST
+        val restricted = (live.optBoolean("restricted") || pending && whiteSelected) && (active || pending)
+        val failed = !active && !pending && live.optBoolean("failed")
         val frozen = live.optString("probe") == "TSPU_FREEZE_DETECTED" ||
             (!active && System.currentTimeMillis() - live.optLong("lastFreeze") in 0..30_000L)
         val accent = when { frozen -> red; restricted -> amber; active -> green; else -> muted }
-        status.text = when { frozen -> "Передача остановилась"; active && restricted -> "Белый список • подключено"
+        status.text = when { failed -> "Подключение не удалось"; frozen -> "Передача остановилась"; active && restricted -> "Белый список • подключено"
             active -> "VPN подключён"; pending && restricted -> "Белый список • подключение"; pending -> "Подключение"; else -> "VPN выключен" }
-        status.setTextColor(accent)
+        status.setTextColor(if (failed) red else accent)
         val step = when (live.optString("step")) { "ru-cdn" -> "RU CDN (XHTTP)"; "turn" -> "WebRTC / TURN"; "dns" -> "DNS-туннель"; else -> "" }
         route.text = when { active -> data.getServiceTransport().ifBlank { data.getServiceBackend() }
-            pending && step.isNotBlank() && restricted -> step; pending -> "Выбор транспорта"; else -> "Нет активного маршрута" }
+            pending && step.isNotBlank() && restricted -> step
+            pending -> "Выбор транспорта"
+            else -> "Нет активного маршрута" }
         probe.text = if ((active || pending) && live.has("probe")) buildString {
             append("Проба • ").append(live.optInt("bytes")).append(" Б")
             if (live.has("first")) append("  /  первый байт ").append(live.optLong("first")).append(" мс")
             if (live.optString("probe") != "HEALTHY") append("  /  не пройдена")
-        } else "Ожидаем сквозную пробу"
+        } else if (pending) "Проверяем передачу данных…" else ""
+        probe.visibility = if (probe.text.isEmpty()) View.GONE else View.VISIBLE
+        reason.text = when {
+            failed && live.optBoolean("restricted") ->
+                "Маршруты исчерпаны. Проверьте другой DNS-профиль или добавьте свой CDN / TURN."
+            failed -> live.optString("reason")
+            restricted -> listOfNotNull(
+                live.optInt("attempt").takeIf { it > 0 && pending }?.let { "Попытка $it из ${live.optInt("total")}" },
+                live.optString("dnsProfile").ifBlank { null },
+                live.optString("reason").ifBlank { null }
+            ).joinToString(" • ")
+            else -> ""
+        }
+        reason.visibility = if (reason.text.isEmpty()) View.GONE else View.VISIBLE
+        whiteTile.text = when {
+            whiteSelected && pending -> "Белые списки\nОстановить подключение"
+            whiteSelected && active -> "Белые списки\nОтключить VPN"
+            active || pending -> "Белые списки\nПереключить маршрут"
+            else -> "Белые списки\nПодключиться"
+        }
+        whiteTile.isEnabled = available()
         action.text = when { active -> "Отключить VPN"; pending -> "Остановить подключение"; else -> "Подключить VPN" }
         action.isEnabled = available()
-        val key = "$active/$restricted/$frozen"
+        val key = "$active/$restricted/$frozen/$whiteSelected"
         if (key != styleKey) {
             styleKey = key
             action.background = background(when { frozen -> red; restricted -> amber; else -> green })
             action.setTextColor(ink)
+            whiteTile.background = background(if (whiteSelected || restricted) amber else Color.rgb(70, 53, 26))
+            whiteTile.setTextColor(if (whiteSelected || restricted) ink else Color.WHITE)
         }
         mode.text = if (data.getExitRegionPreference() == "auto") "Режим • " + choices[RouteStore.choice(activity).ordinal] else "Режим • ручной выбор"
         details.visibility = if (expanded) View.VISIBLE else View.GONE

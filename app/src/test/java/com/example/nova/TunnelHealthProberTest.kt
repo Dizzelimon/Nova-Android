@@ -57,6 +57,14 @@ class TunnelHealthProberTest {
         assertTrue(result.durationMs < 2500)
     }
 
+    @Test fun dnsAllowsVerifiedPayloadThatNeedsMoreThanFiveSeconds() {
+        server.enqueue(response().throttleBody(8192, 1350, TimeUnit.MILLISECONDS))
+        val result = probe().request("slow-dns", client, slowDns = true).await()
+        assertEquals(TunnelHealthProber.Status.HEALTHY, result.status)
+        assertEquals(TunnelHealthProber.SIZE, result.bytes)
+        assertTrue(result.durationMs >= 5000)
+    }
+
     @Test fun continuousSlowTransferIsReportedSeparately() {
         server.enqueue(response().throttleBody(2048, 180, TimeUnit.MILLISECONDS))
         val result = probe(1500).request("route", client).await()
@@ -133,6 +141,6 @@ class TunnelHealthProberTest {
         assertNotNull(server.takeRequest(2, TimeUnit.SECONDS))
         probe.invalidate()
         assertEquals(TunnelHealthProber.Status.CANCELLED, old.await().status)
-        assertEquals(TunnelHealthProber.Status.HEALTHY, probe.request("wifi", client).await().status)
+        assertEquals(TunnelHealthProber.Status.HEALTHY, probe.request("wifi", client.newBuilder().connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS)).build()).await().status)
     }
 }

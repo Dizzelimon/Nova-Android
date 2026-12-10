@@ -6,7 +6,6 @@ import okhttp3.Callback
 import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.EventListener
-import okhttp3.Handshake
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -48,8 +47,8 @@ internal class WhitelistDetector {
             val domesticOk = readings.count { it.target.domestic && it.outcome == Outcome.TLS_OK }
             val mode = when {
                 externalOk >= 2 -> Mode.NORMAL
-                domesticOk >= 2 && external.size >= 2 &&
-                    external.all { it.outcome == Outcome.TIMEOUT || it.outcome == Outcome.DROPPED } -> Mode.WHITELIST
+                domesticOk >= 2 && external.size >= 2 && externalOk == 0 &&
+                    external.count { it.outcome == Outcome.TIMEOUT || it.outcome == Outcome.DROPPED } >= 2 -> Mode.WHITELIST
                 else -> Mode.INCONCLUSIVE
             }
             return Survey(mode, readings)
@@ -97,16 +96,11 @@ internal class WhitelistDetector {
                     override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
                         connecting.set(true)
                     }
-                    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
-                        if (handshake != null) {
-                            answer.compareAndSet(null, Outcome.TLS_OK)
-                            call.cancel()
-                        }
-                    }
                 }).build().newCall(Request.Builder().url("https://${target.host}/").head().build())
                 call.enqueue(object : Callback {
                     override fun onResponse(call: Call, response: Response) {
                         response.close()
+                        answer.compareAndSet(null, Outcome.TLS_OK)
                         done.countDown()
                     }
                     override fun onFailure(call: Call, e: IOException) {

@@ -283,7 +283,7 @@ android {
             initWith(getByName("debug"))
             isDebuggable = false
             applicationIdSuffix = ".community"
-            versionNameSuffix = "-community.2"
+            versionNameSuffix = "-community.3"
             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             matchingFallbacks += listOf("debug")
             buildConfigField("boolean", "UPDATER_ENABLED", "false")
@@ -330,7 +330,7 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("community")) { variant ->
-        variant.outputs.forEach { it.versionCode.set(170) }
+        variant.outputs.forEach { it.versionCode.set(171) }
     }
 }
 

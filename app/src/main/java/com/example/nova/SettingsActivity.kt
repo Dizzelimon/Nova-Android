@@ -91,6 +91,10 @@ import kotlinx.coroutines.withContext
 
 
 class SettingsActivity : AppCompatActivity() {
+    companion object {
+        internal const val EXTRA_OPEN_DNS_PROFILES = "open_dns_profiles"
+    }
+
 
 
 
@@ -380,6 +384,9 @@ class SettingsActivity : AppCompatActivity() {
 
         NovaFontHelper.apply(findViewById(android.R.id.content))
         appliedAppearanceSignature = appearanceSignature()
+        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_OPEN_DNS_PROFILES, false)) {
+            window.decorView.post { if (!isFinishing && !isDestroyed) showDnsProfilesDialog() }
+        }
 
         
 
@@ -3127,7 +3134,7 @@ class SettingsActivity : AppCompatActivity() {
             // Причина всегда названа: выключенный пункт без объяснения — это
             // тупик, из которого человеку некуда идти (I4).
             val note = when {
-                !selectable -> "выключен, пока есть свои профили"
+                !selectable && profile.usable -> "запасной профиль в каскаде «Белые списки»"
                 profile.blockedReason.isNotEmpty() -> profile.blockedReason
                 profile.resolvers.isNotEmpty() -> "${profile.domain}, своих адресов ${profile.resolvers.size}"
                 else -> profile.domain
@@ -3276,7 +3283,7 @@ class SettingsActivity : AppCompatActivity() {
         render()
 
         val dialog = android.app.AlertDialog.Builder(this)
-            .setTitle("Профили для White")
+            .setTitle("Профили DNS")
             .setView(scroll)
             .setPositiveButton("Готово", null)
             .showNova()

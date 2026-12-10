@@ -31,6 +31,7 @@ internal class TunnelHealthProber(
         )
         val controlHosts = controlSources.map { java.net.URI(it).host }
         const val SIZE = 36 * 1024
+        const val DNS_TIMEOUT_MS = 22_000L
         private val deadlines = java.util.concurrent.ScheduledThreadPoolExecutor(1) { job ->
             Thread(job, "NovaProbeDeadline").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
@@ -43,7 +44,8 @@ internal class TunnelHealthProber(
             .retryOnConnectionFailure(false).build()
     }
 
-    internal inner class Flight(client: OkHttpClient, url: String) {
+    internal inner class Flight(client: OkHttpClient, url: String, private val slowDns: Boolean) {
+        private val flightTimeout = if (slowDns) DNS_TIMEOUT_MS else timeoutMs
         private val start = now()
         private val done = CountDownLatch(1)
         private var deadline: java.util.concurrent.ScheduledFuture<*>? = null
@@ -58,7 +60,7 @@ internal class TunnelHealthProber(
         @Volatile var finishedAt = 0L
             private set
         private val call = client.newBuilder()
-            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(flightTimeout, TimeUnit.MILLISECONDS)
             .eventListener(object : EventListener() {
                 override fun secureConnectEnd(call: Call, handshake: Handshake?) {
                     if (handshake != null) tlsAt = now()
@@ -70,8 +72,13 @@ internal class TunnelHealthProber(
 
         private fun timedOut(): Status {
             if (tlsAt < 0) return Status.TIMEOUT
-            return if (now() - maxOf(tlsAt, lastProgress) >= minOf(1_000L, timeoutMs / 2))
-                Status.TSPU_FREEZE_DETECTED else Status.SLOW
+            val idle = now() - maxOf(tlsAt, lastProgress)
+            if (slowDns) {
+                // A slow DNS carrier can spend seconds waiting for the first byte.
+                if (count == 0) return Status.TIMEOUT
+                return if (count >= 15 * 1024 && idle >= 5_000) Status.TSPU_FREEZE_DETECTED else Status.SLOW
+            }
+            return if (idle >= minOf(1_000L, flightTimeout / 2)) Status.TSPU_FREEZE_DETECTED else Status.SLOW
         }
 
         @Synchronized private fun finish(status: Status): Result {
@@ -88,10 +95,10 @@ internal class TunnelHealthProber(
             deadline = deadlines.schedule({
                 finish(timedOut())
                 call.cancel()
-            }, (start + timeoutMs - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            }, (start + flightTimeout - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    finish(if (e is InterruptedIOException || now() - start >= timeoutMs) timedOut() else Status.NETWORK_ERROR)
+                    finish(if (e is InterruptedIOException || now() - start >= flightTimeout) timedOut() else Status.NETWORK_ERROR)
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -109,7 +116,7 @@ internal class TunnelHealthProber(
                         try {
                             val input = body.byteStream()
                             while (count < SIZE && result == null) {
-                                if (now() - start >= timeoutMs) {
+                                if (now() - start >= flightTimeout) {
                                     finish(timedOut())
                                     return
                                 }
@@ -125,7 +132,7 @@ internal class TunnelHealthProber(
                             }
                             val hash = digest.digest().joinToString("") { b -> "%02x".format(b) }
                             finish(when {
-                                now() - start >= timeoutMs -> Status.SLOW
+                                now() - start >= flightTimeout -> Status.SLOW
                                 hash == expectedHash -> Status.HEALTHY
                                 else -> Status.BAD_RESPONSE
                             })
@@ -142,7 +149,7 @@ internal class TunnelHealthProber(
         /** Also bounds the caller when an Android DNS lookup outlives OkHttp cancellation. */
         fun await(): Result {
             try {
-                done.await((start + timeoutMs - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+                done.await((start + flightTimeout - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return Result(Status.CANCELLED, 0, null, 0)
@@ -164,7 +171,7 @@ internal class TunnelHealthProber(
     private var activeKey: Any? = null
     private var source = 0
 
-    @Synchronized fun request(key: Any, client: OkHttpClient): Flight {
+    @Synchronized fun request(key: Any, client: OkHttpClient, slowDns: Boolean = false): Flight {
         val previous = active
         if (previous != null && key == activeKey) {
             val value = previous.result ?: return previous
@@ -176,7 +183,7 @@ internal class TunnelHealthProber(
         }
         previous?.cancel()
         activeKey = key
-        return Flight(client, sources[source]).also { active = it; it.start() }
+        return Flight(client, sources[source], slowDns).also { active = it; it.start() }
     }
 
     @Synchronized fun owns(flight: Flight) = active === flight

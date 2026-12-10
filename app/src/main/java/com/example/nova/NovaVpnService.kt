@@ -309,6 +309,7 @@ class NovaVpnService : OperaNativeVpnService() {
     private var probeUnderlay: android.net.Network? = null
     @Volatile private var lastSurveyMode: WhitelistDetector.Mode? = null
     @Volatile private var restrictedStep = false
+    @Volatile private var dnsRouteProfileId: String? = null
     @Volatile private var turnPort = 0
     @Volatile private var protectTurnTransition = false
     private var transitionGuard: ParcelFileDescriptor? = null
@@ -420,7 +421,7 @@ class NovaVpnService : OperaNativeVpnService() {
         val cancelled = TunnelHealthProber.Result(TunnelHealthProber.Status.CANCELLED, 0, null, 0)
         val flight = synchronized(healthProber) {
             if (!current()) return cancelled
-            healthProber.request(key, builder.build())
+            healthProber.request(key, builder.build(), slowDns = backend == BACKEND_DNS)
         }
         val result = if (Looper.myLooper() == Looper.getMainLooper()) flight.poll() ?: return null else flight.await()
         synchronized(healthProber) {
@@ -3328,7 +3329,11 @@ class NovaVpnService : OperaNativeVpnService() {
             holdTurnGuard()
             preferGracefulOperaStopOnce = true
         }
-        if (replacing == null) restrictedStep = false
+        dnsRouteProfileId = null
+        if (replacing == null) {
+            restrictedStep = false
+            RouteStore.update(this, "step" to null, "reason" to null, "failed" to null, "lastFreeze" to null)
+        }
         refreshNetworkSurvey()
         invalidateHealthProbe()
         lastStoppedStateCleanupAtMs = 0L
@@ -6330,6 +6335,18 @@ class NovaVpnService : OperaNativeVpnService() {
         }
     }
 
+    private data class CascadeStep(val chip: String, val dnsProfileId: String? = null)
+
+    private fun cascadeSteps(mode: WhitelistDetector.Mode?): List<CascadeStep> {
+        val standard = CascadePolicy.transports(mode, AUTO_CHAIN)
+        val dns = if (mode == WhitelistDetector.Mode.WHITELIST)
+            DnsProfileStore.read(this).whitelistCandidates() else emptyList()
+        return standard.flatMap { chip ->
+            if (chip == "dns" && dns.isNotEmpty()) dns.map { CascadeStep(chip, it.id) }
+            else listOf(CascadeStep(chip))
+        }
+    }
+
     private fun autoChainSkipReason(chip: String, clientData: ClientData): String? = when (chip) {
         "turn" -> if (TurnProcess.binary(this).canExecute() && RouteStore.turn(this) != null) null else "нет профиля TURN"
         "ru-cdn" -> if (clientData.enabledVlessProfileLinks().any { link ->
@@ -6366,7 +6383,8 @@ class NovaVpnService : OperaNativeVpnService() {
         var exhausted = false
         try {
             try {
-                refreshNetworkSurvey()?.get(6, TimeUnit.SECONDS)
+                val survey = refreshNetworkSurvey()
+                if (RouteStore.choice(this) == RouteStore.Choice.AUTO) survey?.get(6, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return
@@ -6378,14 +6396,14 @@ class NovaVpnService : OperaNativeVpnService() {
                 LogManager.d("Не удалось проверить сеть. Используем сохранённый порядок транспортов.")
             }
             var mode = currentCascadeMode()
-            var chain = CascadePolicy.transports(mode, AUTO_CHAIN)
+            var chain = cascadeSteps(mode)
             var position = 0
             while (true) {
                 if (isUserStopped || explicitStopRequested || connectGeneration.get() != generation) return
                 val latest = CascadePolicy.effective(mode, currentCascadeMode())
                 if (latest != null && latest != mode) {
                     mode = latest
-                    chain = CascadePolicy.transports(mode, AUTO_CHAIN)
+                    chain = cascadeSteps(mode)
                     position = 0
                 }
                 if (!isConnectGenerationCurrent(generation)) return
@@ -6405,10 +6423,13 @@ class NovaVpnService : OperaNativeVpnService() {
                     position = 0
                     continue
                 }
-                val chip = chain[position++]
+                val step = chain[position++]
+                val chip = step.chip
                 restrictedStep = mode == WhitelistDetector.Mode.WHITELIST
                 LocalAppProxyManager.restrictRoute(if (restrictedStep) 0 else null)
-                RouteStore.update(this, "restricted" to restrictedStep, "gateway" to false, "step" to chip)
+                RouteStore.update(this, "restricted" to restrictedStep, "gateway" to false, "step" to chip,
+                    "attempt" to position, "total" to chain.size, "reason" to null, "failed" to null, "dnsProfile" to null)
+                broadcastState(STATE_CONNECTING)
                 val skip = autoChainSkipReason(chip, clientData)
                 if (skip != null) {
                     RouteStore.update(this, "reason" to skip)
@@ -6416,12 +6437,19 @@ class NovaVpnService : OperaNativeVpnService() {
                     continue
                 }
                 val region = ConnectionSelectorPolicy.storedValueForChip(chip, clientData.getOperaSubRegionPreference())
-                LogManager.log("Авто: шаг $position/${chain.size} — ${chip.uppercase()}, не больше ${AUTO_STEP_BUDGET_MS / 1000} с.")
                 autoStepFailed = false
                 isRunning = true
                 val stepGeneration = generation
-                val deadline = SystemClock.elapsedRealtime() + AUTO_STEP_BUDGET_MS
+                // StormDNS can spend 90 s finding a carrier. Allow two 36 KiB checks
+                // if the first control host fails before any data is transferred.
+                val budget = if (chip == "dns") AUTO_STEP_BUDGET_MS + TunnelHealthProber.DNS_TIMEOUT_MS else AUTO_STEP_BUDGET_MS
+                val deadline = SystemClock.elapsedRealtime() + budget
+                LogManager.log("Авто: шаг $position/${chain.size} — ${chip.uppercase()}, до ${budget / 1000} с.")
                 val worker = startSafeServiceThread("NovaAuto-$chip") {
+                    if (chip == "dns" && restrictedStep) {
+                        runDnsPhase(clientData, stepGeneration, step.dnsProfileId)
+                        return@startSafeServiceThread
+                    }
                     if (chip == "turn") {
                         try { runTurnPhase(clientData, stepGeneration) }
                         finally { if (isConnectGenerationCurrent(stepGeneration)) autoStepFailed = true }
@@ -6443,7 +6471,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 val outcome = superviseAutoStep(stepGeneration, deadline, worker, mode)
                 if (outcome == AutoStepResult.ABORTED) return
                 val reason = when {
-                    stepGeneration == frozenGeneration -> "TLS работает, передача остановилась. Выбран следующий транспорт."
+                    stepGeneration == frozenGeneration -> "После TLS передача остановилась. Переходим к следующему маршруту."
                     outcome == AutoStepResult.RECLASSIFIED -> "Доступность сети изменилась."
                     outcome == AutoStepResult.TIMEOUT -> "Транспорт не ответил вовремя."
                     else -> "Предыдущий транспорт перестал передавать данные."
@@ -6460,13 +6488,13 @@ class NovaVpnService : OperaNativeVpnService() {
                 when (outcome) {
                     AutoStepResult.RECLASSIFIED -> {
                         mode = CascadePolicy.effective(mode, currentCascadeMode())
-                        chain = CascadePolicy.transports(mode, AUTO_CHAIN)
+                        chain = cascadeSteps(mode)
                         position = 0
                         continue
                     }
                     AutoStepResult.ABORTED -> return
                     AutoStepResult.FAILED -> LogManager.log("Авто: ${chip.uppercase()} не поднялся — следующий режим.")
-                    AutoStepResult.TIMEOUT -> LogManager.log("Авто: ${chip.uppercase()} не поднялся за ${AUTO_STEP_BUDGET_MS / 1000} с — следующий режим.")
+                    AutoStepResult.TIMEOUT -> LogManager.log("Авто: ${chip.uppercase()} не поднялся за ${budget / 1000} с — следующий режим.")
                 }
             }
             exhausted = true
@@ -6477,6 +6505,7 @@ class NovaVpnService : OperaNativeVpnService() {
         }
         if (exhausted && !isUserStopped && !explicitStopRequested && connectGeneration.get() == generation) {
             LogManager.log("Авто: ни один режим не поднялся.")
+            RouteStore.update(this, "failed" to true)
             isRunning = false
             setCurrentBackend(BACKEND_WARP)
             broadcastState(STATE_STOPPED)
@@ -10086,7 +10115,7 @@ class NovaVpnService : OperaNativeVpnService() {
             isConnectGenerationCurrent(connectGenerationId) &&
             // Нажатие кнопки важнее текущего кандидата: дожидаться его ответа значит
             // держать пользователя ещё несколько секунд на узле, который он уже отверг.
-            !pendingVlessProfileSwitch
+            !pendingVlessProfileSwitch && frozenGeneration != connectGenerationId
         ) {
             val remainingMs = deadline - SystemClock.elapsedRealtime()
             if (remainingMs <= 0L) return false
@@ -10725,13 +10754,13 @@ class NovaVpnService : OperaNativeVpnService() {
      * Возвращает `true`, когда заниматься больше нечем — туннель поднят либо нас
      * отменили снаружи, — и `false`, когда поднять не удалось.
      */
-    private fun runDnsPhase(clientData: ClientData, connectGenerationId: Int): Boolean {
+    private fun runDnsPhase(clientData: ClientData, connectGenerationId: Int, profileId: String? = null): Boolean {
         if (!dnsPhaseActive.compareAndSet(false, true)) {
             LogManager.log("DNS: фаза уже идёт в этом процессе — второй заход не заводим.")
             return true
         }
         try {
-            return runDnsPhaseLocked(clientData, connectGenerationId)
+            return runDnsPhaseLocked(clientData, connectGenerationId, profileId)
         } finally {
             dnsPhaseActive.set(false)
         }
@@ -10750,9 +10779,10 @@ class NovaVpnService : OperaNativeVpnService() {
      * оператора берутся из свойств текущей подложной сети, а у новой сети
      * они свои. `null` — подключаться нечем, причина уже в журнале (I4).
      */
-    private fun resolveDnsTunnelPlan(): DnsTunnelPlan? {
+    private fun resolveDnsTunnelPlan(profileId: String? = null): DnsTunnelPlan? {
         val profiles = DnsProfileStore.read(this)
-        val profile = profiles.active()
+        val profile = if (profileId == null) profiles.active()
+            else profiles.whitelistCandidates().firstOrNull { it.id == profileId }
         if (profile == null) {
             // Отказ вслух, а не молча (I4). Причина называется по имени: «нет
             // профилей» и «профиль есть, но он на чужом движке» лечатся разным.
@@ -10791,7 +10821,7 @@ class NovaVpnService : OperaNativeVpnService() {
         return DnsTunnelPlan(profile, endpoint, resolvers)
     }
 
-    private fun runDnsPhaseLocked(clientData: ClientData, connectGenerationId: Int): Boolean {
+    private fun runDnsPhaseLocked(clientData: ClientData, connectGenerationId: Int, profileId: String?): Boolean {
         // Сверка адреса своего сервера — фоном: эта попытка идёт с тем, что уже
         // известно, а переезд подхватит следующая (лента живёт в файле, общем
         // для процессов).
@@ -10805,8 +10835,10 @@ class NovaVpnService : OperaNativeVpnService() {
         // он выставляет её заново по своим правилам.
         setTelegramTransparentProxyConfigCompat(enabled = false, profile = "off")
         LogManager.log("DNS: обходы для Telegram (WSS-ретрансляция) на паузе на время режима DNS.")
-        val plan = resolveDnsTunnelPlan() ?: return false
+        val plan = resolveDnsTunnelPlan(profileId) ?: return false
         val profile = plan.profile
+        if (restrictedStep) RouteStore.update(this, "dnsProfile" to profile.name,
+            "reason" to "Проверяем DNS-профиль и передачу 36 КБ.")
         val endpoint = plan.endpoint
         val resolvers = plan.resolvers
 
@@ -10822,7 +10854,7 @@ class NovaVpnService : OperaNativeVpnService() {
         val socksPort = startDnsEngine(plan, connectGenerationId)
         if (socksPort == 0) return false
         dnsSocksPort = socksPort
-        if (!hasLocalSocksConnectivity(socksPort, connectGenerationId)) {
+        if (!verifyDnsRoute(socksPort, connectGenerationId)) {
             stopDnsTunnelQuietly()
             return false
         }
@@ -10853,6 +10885,8 @@ class NovaVpnService : OperaNativeVpnService() {
             stopDnsTunnelQuietly()
             return true
         }
+        dnsRouteProfileId = profile.id.takeIf { profileId != null }
+        if (restrictedStep) RouteStore.update(this, "reason" to null)
         markSuccessfulTunnelProbe()
         broadcastState(STATE_CONNECTED)
         LogManager.log(
@@ -10921,7 +10955,7 @@ class NovaVpnService : OperaNativeVpnService() {
         }
         try {
             LogManager.log("DNS: смена сети — перезапускаем движок на порту $port, VPN-интерфейс не трогаем.")
-            val plan = resolveDnsTunnelPlan() ?: return false
+            val plan = resolveDnsTunnelPlan(dnsRouteProfileId) ?: return false
             stopDnsTunnelQuietly()
             invalidateHealthProbe()
             val restarted = startDnsEngine(plan, connectGenerationId, preferredPort = port)
@@ -10935,7 +10969,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 return false
             }
             dnsSocksPort = port
-            if (!hasLocalSocksConnectivity(port, connectGenerationId)) {
+            if (!verifyDnsRoute(port, connectGenerationId)) {
                 stopDnsTunnelQuietly()
                 return false
             }
@@ -10946,6 +10980,20 @@ class NovaVpnService : OperaNativeVpnService() {
             return true
         } finally {
             dnsPhaseActive.set(false)
+        }
+    }
+
+    private fun verifyDnsRoute(port: Int, generation: Int): Boolean {
+        val first = payloadProbe(socksPort = port, generation = generation) ?: return false
+        return when (first.status) {
+            TunnelHealthProber.Status.HEALTHY -> true
+            TunnelHealthProber.Status.TIMEOUT, TunnelHealthProber.Status.NETWORK_ERROR,
+            TunnelHealthProber.Status.BAD_RESPONSE -> {
+                if (isUserStopped || !isConnectGenerationCurrent(generation)) return false
+                invalidateHealthProbe() // advances to the other control host
+                hasLocalSocksConnectivity(port, generation)
+            }
+            else -> false
         }
     }
 

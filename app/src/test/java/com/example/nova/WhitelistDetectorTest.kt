@@ -16,6 +16,11 @@ class WhitelistDetectorTest {
     @Test fun workingRuAndExternalDrops() {
         assertEquals(Mode.WHITELIST, mode(List(2) { Outcome.TLS_OK }, listOf(Outcome.DROPPED, Outcome.TIMEOUT)))
     }
+    @Test fun twoDropsStillDetectWhitelistWhenThirdHostFailsDns() {
+        val domestic = List(3) { Outcome.TLS_OK }
+        assertEquals(Mode.WHITELIST, mode(domestic, listOf(Outcome.DROPPED, Outcome.TIMEOUT, Outcome.DNS_ERROR)))
+        assertEquals(Mode.INCONCLUSIVE, mode(domestic, listOf(Outcome.DROPPED, Outcome.TIMEOUT, Outcome.TLS_OK)))
+    }
     @Test fun dnsCertificateAndOfflineAreInconclusive() {
         for (error in listOf(Outcome.DNS_ERROR, Outcome.TLS_ERROR, Outcome.REFUSED, Outcome.UNAVAILABLE)) {
             assertEquals(Mode.INCONCLUSIVE, mode(List(3) { Outcome.TLS_OK }, listOf(Outcome.TIMEOUT, error)))

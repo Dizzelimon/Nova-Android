@@ -25,6 +25,17 @@ class DnsProfileStoreTest {
      * у которого есть собственный, незачем.
      */
     @Test
+    fun `whitelist skips invalid profiles and keeps the built-in profile last`() {
+        val first = own("first")
+        val unusable = own("invalid", key = "")
+        val second = own("second")
+        val builtIn = own("default").copy(builtIn = true)
+        val candidates = DnsProfileList(listOf(builtIn, first, unusable, second))
+        assertEquals(first, candidates.active())
+        assertEquals(listOf(first, second, builtIn), candidates.whitelistCandidates())
+    }
+
+    @Test
     fun `the built-in profile switches off as soon as an imported one exists`() {
         val empty = DnsProfileStore.withBuiltIn(DnsProfileList())
         val builtIn = empty.profiles.single { it.builtIn }

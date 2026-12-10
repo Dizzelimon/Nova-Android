@@ -96,6 +96,12 @@ data class DnsProfileList(
      */
     fun active(): DnsProfile? = profiles.firstOrNull { selectable(it) && it.usable }
 
+    /** White uses each usable profile in list order and the Nova profile as a final fallback. */
+    fun whitelistCandidates(): List<DnsProfile> {
+        val usable = profiles.filter { it.usable }
+        return usable.filterNot { it.builtIn } + usable.filter { it.builtIn }
+    }
+
     /** Все адреса выбранного списка: свой, затем встроенный, иначе пусто. */
     fun resolverAddresses(): List<String> {
         if (resolverListId.isEmpty()) return emptyList()

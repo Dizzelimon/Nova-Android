@@ -185,8 +185,8 @@ open class StormDnsEngine internal constructor(private val directoryName: String
             start()
         }
 
-        val deadline = System.currentTimeMillis() + READY_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
+        val deadline = android.os.SystemClock.elapsedRealtime() + READY_TIMEOUT_MS
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
             if (ready.await(500, TimeUnit.MILLISECONDS)) break
             if (shouldAbort()) {
                 logger("DNS: подъём движка прерван — отключение по ходу перебора несущих.")
