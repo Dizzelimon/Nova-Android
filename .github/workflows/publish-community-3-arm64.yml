@@ -1,0 +1,26 @@
+name: Attach the signed ARM64 APK to Community 3
+
+on:
+  push:
+    branches: [release/community-3-arm64]
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'Dizzelimon/Nova-Android'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Restore and verify the signed ARM64 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 'https://github.com/Dizzelimon/Nova-Android/releases/download/v1.35.2-community.3/Nova-Android-1.35.2-community.3.apk' -o "$RUNNER_TEMP/base.apk"
+          python3 .release/community-3-arm64/restore.py "$RUNNER_TEMP/base.apk" "$RUNNER_TEMP/Nova-Android-1.35.2-community.3-arm64.apk"
+      - name: Attach the APK to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v1.35.2-community.3 "$RUNNER_TEMP/Nova-Android-1.35.2-community.3-arm64.apk" --repo Dizzelimon/Nova-Android
