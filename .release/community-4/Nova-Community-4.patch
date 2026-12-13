@@ -1,0 +1,2071 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 5516c33..e4db7ee 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -283,10 +283,10 @@ android {
+             initWith(getByName("debug"))
+             isDebuggable = false
+             applicationIdSuffix = ".community"
+-            versionNameSuffix = "-community.3"
++            versionNameSuffix = "-community.4"
+             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
+             matchingFallbacks += listOf("debug")
+-            buildConfigField("boolean", "UPDATER_ENABLED", "false")
++            // Inherit the flavor setting. Only GitHub builds check the Community release channel.
+         }
+     }
+ 
+@@ -330,7 +330,7 @@ android {
+ 
+ androidComponents {
+     onVariants(selector().withBuildType("community")) { variant ->
+-        variant.outputs.forEach { it.versionCode.set(171) }
++        variant.outputs.forEach { it.versionCode.set(172) }
+     }
+ }
+ 
+@@ -505,7 +505,6 @@ dependencies {
+     implementation("org.apache.commons:commons-compress:1.27.1")
+     implementation("org.tukaani:xz:1.10")
+     implementation(libs.androidx.core.ktx)
+-    implementation("org.jsoup:jsoup:1.24.1")
+     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
+     implementation(libs.androidx.appcompat)
+     implementation(libs.material)
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index f321c5f..0abd3e6 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -194,14 +194,6 @@
+             android:launchMode="singleTop"
+             android:theme="@style/Theme.Nova.Settings" />
+ 
+-        <activity android:name=".ReaderActivity" android:exported="false"
+-            android:label="Без VPN" android:theme="@style/Theme.Nova.Settings" />
+-        <service android:name=".StandaloneProxyService" android:exported="false"
+-            android:foregroundServiceType="specialUse" android:stopWithTask="true">
+-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+-                android:value="User-started loopback SOCKS proxy for selected applications" />
+-        </service>
+-
+         <service
+             android:name=".NovaVpnService"
+             android:process=":vpn"
+diff --git a/app/src/main/java/com/example/nova/AppUpdateManager.kt b/app/src/main/java/com/example/nova/AppUpdateManager.kt
+index bddbf0d..d2c02ab 100644
+--- a/app/src/main/java/com/example/nova/AppUpdateManager.kt
++++ b/app/src/main/java/com/example/nova/AppUpdateManager.kt
+@@ -317,7 +317,7 @@ object AppUpdateManager {
+ 
+     /** Что сказать человеку, когда за обновлением не пускает режим DNS. */
+     const val DNS_MODE_BLOCK_MESSAGE: String =
+-        "В режиме White обновления отключены: канал слишком узкий"
++        "Обновления приостановлены на время работы DNS-туннеля"
+ 
+     /**
+      * Идёт ли сейчас сеанс по DNS — и значит, наружу за обновлением ходить нельзя.
+@@ -990,6 +990,7 @@ object AppUpdateManager {
+      * же, что у тега.
+      */
+     private fun fetchMetadata(context: Context): ApkUpdateMetadata? {
++        if (BuildConfig.BUILD_TYPE == "community") return CommunityReleases.latest(context)
+         val feed = fetchFeedMetadata()
+         val release = fetchLatestReleaseByTag()
+         if (feed == null) return release ?: fetchLatestGithubRelease()
+@@ -1111,6 +1112,7 @@ object AppUpdateManager {
+         metadata: ApkUpdateMetadata,
+         allowMetered: Boolean,
+     ): Boolean {
++        if (BuildConfig.BUILD_TYPE == "community" && !CommunityReleases.accepts(metadata)) return false
+         val clientData = ClientData(context)
+         if (getReadyDownloadedUpdate(context, clientData)?.version == metadata.version) {
+             if (clientData.getServiceState() == NovaVpnService.STATE_STOPPED) {
+@@ -2453,6 +2455,9 @@ object AppUpdateManager {
+             @Suppress("DEPRECATION")
+             context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+         } ?: return null
++        if (BuildConfig.BUILD_TYPE == "community" &&
++            androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo) <= BuildConfig.VERSION_CODE.toLong()
++        ) return null
+         return ParsedDownloadedApk(
+             packageName = packageInfo.packageName.orEmpty(),
+             versionName = packageInfo.versionName.orEmpty(),
+@@ -2560,6 +2565,9 @@ object AppUpdateManager {
+         expectedVersion: String,
+         expectedSha256: String,
+     ): DownloadedApkValidationResult {
++        if (BuildConfig.BUILD_TYPE == "community" && !CommunityReleases.checksum.matches(expectedSha256)) {
++            return DownloadedApkValidationResult(failureReason = "Нет контрольной суммы выпуска Community.")
++        }
+         val parsedApk = inspectDownloadedApk(context, apkFile)
+             ?: return DownloadedApkValidationResult(
+                 failureReason = "Скачанный APK не читается Android PackageManager. Удаляем его как повреждённый.",
+diff --git a/app/src/main/java/com/example/nova/CommunityReleases.kt b/app/src/main/java/com/example/nova/CommunityReleases.kt
+new file mode 100644
+index 0000000..f57198c
+--- /dev/null
++++ b/app/src/main/java/com/example/nova/CommunityReleases.kt
+@@ -0,0 +1,80 @@
++package com.example.nova
++
++import android.content.Context
++import android.os.Build
++import org.json.JSONObject
++import java.net.HttpURLConnection
++import java.net.URL
++
++/** Community has a different package, release channel and signing key. Never merge the two feeds. */
++internal object CommunityReleases {
++    private const val REPO = "Dizzelimon/Nova-Android"
++    const val PAGE = "https://github.com/$REPO/releases"
++    private val versionPattern = Regex("""[0-9]{1,6}([.][0-9]{1,6}){2}-community[.][0-9]{1,6}""")
++    val checksum = Regex("[a-fA-F0-9]{64}")
++
++    private fun url(version: String, suffix: String) =
++        "$PAGE/download/v$version/Nova-Android-$version$suffix.apk"
++
++    fun accepts(metadata: ApkUpdateMetadata): Boolean = with(metadata) {
++        versionPattern.matches(version) && checksum.matches(sha256) &&
++            (url == url(version, "") || url == url(version, "-arm64"))
++    }
++
++    fun select(json: JSONObject, abis: List<String>): ApkUpdateMetadata? {
++        if (json.optBoolean("draft") || json.optBoolean("prerelease")) return null
++        val tag = json.optString("tag_name")
++        if (!tag.startsWith("v")) return null
++        val version = tag.drop(1)
++        if (!versionPattern.matches(version)) return null
++        val assets = json.optJSONArray("assets") ?: return null
++        val variants = when {
++            "arm64-v8a" in abis -> listOf("-arm64", "")
++            "armeabi-v7a" in abis -> listOf("")
++            else -> return null
++        }
++        for (variant in variants) {
++            val target = url(version, variant)
++            for (i in 0 until assets.length()) {
++                val asset = assets.optJSONObject(i) ?: continue
++                if (asset.optString("name") != target.substringAfterLast('/') ||
++                    asset.optString("browser_download_url") != target ||
++                    asset.optString("state") != "uploaded") continue
++                val digest = asset.optString("digest")
++                if (!digest.startsWith("sha256:")) continue
++                val metadata = ApkUpdateMetadata(version, target, digest.substringAfter(':').lowercase())
++                if (accepts(metadata)) return metadata
++            }
++        }
++        return null
++    }
++
++    fun latest(context: Context): ApkUpdateMetadata? {
++        val connection = URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection
++        return try {
++            connection.connectTimeout = 6000
++            connection.readTimeout = 6000
++            connection.instanceFollowRedirects = false
++            connection.useCaches = false
++            connection.setRequestProperty("User-Agent", "Nova-Android-Community")
++            connection.setRequestProperty("Accept", "application/vnd.github+json")
++            if (connection.responseCode != 200) return null
++            val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
++            val metadata = select(json, Build.SUPPORTED_ABIS.toList()) ?: return null
++            context.getSharedPreferences("community_release", Context.MODE_PRIVATE).edit()
++                .putString("version", metadata.version)
++                .putString("notes", json.optString("body").take(3000)).apply()
++            metadata
++        } catch (_: Exception) {
++            LogManager.log("Не удалось получить сведения о выпуске Nova Community.")
++            null
++        } finally {
++            connection.disconnect()
++        }
++    }
++
++    fun notes(context: Context, version: String): String {
++        val prefs = context.getSharedPreferences("community_release", Context.MODE_PRIVATE)
++        return if (version == prefs.getString("version", "")) prefs.getString("notes", "").orEmpty() else ""
++    }
++}
+diff --git a/app/src/main/java/com/example/nova/DashboardMetrics.kt b/app/src/main/java/com/example/nova/DashboardMetrics.kt
+new file mode 100644
+index 0000000..d3ba22b
+--- /dev/null
++++ b/app/src/main/java/com/example/nova/DashboardMetrics.kt
+@@ -0,0 +1,127 @@
++package com.example.nova
++
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.Path
++import android.net.TrafficStats
++import android.os.Process
++import android.os.SystemClock
++import android.view.View
++import org.json.JSONObject
++import java.util.Locale
++
++internal object DashboardMetrics {
++    fun size(bytes: Long): String = when {
++        bytes < 0 -> "—"
++        bytes >= 1L shl 30 -> String.format(Locale.ROOT, "%.2f ГБ", bytes / 1073741824.0)
++        bytes >= 1L shl 20 -> String.format(Locale.ROOT, "%.1f МБ", bytes / 1048576.0)
++        bytes >= 1024 -> String.format(Locale.ROOT, "%.1f КБ", bytes / 1024.0)
++        else -> "$bytes Б"
++    }
++
++    fun clock(ms: Long): String {
++        val seconds = ms.coerceAtLeast(0) / 1000
++        return String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
++    }
++
++    fun rate(current: Long, old: Long, elapsed: Long): Long? {
++        if (current < old || old < 0 || elapsed !in 200L..10_000L) return null
++        return (current - old) * 1000L / elapsed
++    }
++
++    fun remaining(deadline: Long, now: Long): String {
++        val left = deadline - now
++        return if (left in 1..180_000L) "до ${(left + 999) / 1000} с" else ""
++    }
++
++    fun probe(live: JSONObject): String {
++        val count = live.optInt("bytes").coerceIn(0, TunnelHealthProber.SIZE)
++        val total = TunnelHealthProber.SIZE / 1024
++        val received = if (count % 1024 == 0) "${count / 1024}" else
++            String.format(Locale.ROOT, "%.1f", count / 1024.0)
++        return when (live.optString("probe")) {
++            "READING" -> "Проверяем связь · $received из $total КБ"
++            "HEALTHY" -> "Проверено $total КБ" + if (live.has("first")) " · первый байт ${live.optLong("first")} мс" else ""
++            "BAD_RESPONSE" -> "Контрольный ответ не прошёл проверку"
++            "TIMEOUT" -> "Сервер не ответил вовремя"
++            "SLOW" -> "Медленная связь · $received из $total КБ"
++            "TSPU_FREEZE_DETECTED" -> "Передача остановилась · $received из $total КБ"
++            "NETWORK_ERROR" -> "Ошибка соединения"
++            else -> ""
++        }
++    }
++}
++
++internal class SpeedChart(context: Context) : View(context) {
++    private val samples = FloatArray(30)
++    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.STROKE
++        strokeWidth = 2f * resources.displayMetrics.density
++        strokeCap = Paint.Cap.ROUND
++        strokeJoin = Paint.Join.ROUND
++    }
++    private val path = Path()
++    private var since = 0L
++    private var previous = 0L
++    private var rx = -1L
++    private var tx = -1L
++    private var count = 0
++
++    fun reset() {
++        previous = 0
++        rx = -1
++        tx = -1
++        count = 0
++        visibility = GONE
++    }
++
++    fun sample(live: JSONObject, accent: Int): String {
++        val start = live.optLong("since")
++        val now = SystemClock.elapsedRealtime()
++        if (start <= 0 || start > now) { reset(); return "" }
++        if (start != since) { reset(); since = start }
++        val currentRx = TrafficStats.getUidRxBytes(Process.myUid())
++        val currentTx = TrafficStats.getUidTxBytes(Process.myUid())
++        val elapsed = now - previous
++        val down = DashboardMetrics.rate(currentRx, rx, elapsed)
++        val up = DashboardMetrics.rate(currentTx, tx, elapsed)
++        if (elapsed >= 200) {
++            previous = now
++            rx = currentRx
++            tx = currentTx
++        }
++        val baseRx = live.optLong("baseRx", -1)
++        val baseTx = live.optLong("baseTx", -1)
++        val used = if (baseRx in 0..currentRx && baseTx in 0..currentTx)
++            "   ·   Nova ${DashboardMetrics.size(currentRx - baseRx + currentTx - baseTx)}" else ""
++        val time = DashboardMetrics.clock(now - start)
++        if (down == null || up == null) return time + used
++        samples.copyInto(samples, 0, 1)
++        samples[samples.lastIndex] = down.toFloat()
++        count = (count + 1).coerceAtMost(samples.size)
++        line.color = accent
++        visibility = if (count >= 2) VISIBLE else GONE
++        invalidate()
++        return "$time$used\n↓ ${DashboardMetrics.size(down)}/с    ↑ ${DashboardMetrics.size(up)}/с"
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        if (count < 2) return
++        val first = samples.size - count
++        var peak = 1024f
++        for (i in first..samples.lastIndex) peak = maxOf(peak, samples[i])
++        val bottom = height - line.strokeWidth
++        line.alpha = 45
++        canvas.drawLine(0f, bottom, width.toFloat(), bottom, line)
++        line.alpha = 255
++        path.reset()
++        for (i in first..samples.lastIndex) {
++            val x = (i - first) * width.toFloat() / (count - 1)
++            val y = bottom - (bottom - line.strokeWidth) * samples[i] / peak
++            if (i == first) path.moveTo(x, y) else path.lineTo(x, y)
++        }
++        canvas.drawPath(path, line)
++    }
++}
+diff --git a/app/src/main/java/com/example/nova/DashboardTools.kt b/app/src/main/java/com/example/nova/DashboardTools.kt
+new file mode 100644
+index 0000000..1376b45
+--- /dev/null
++++ b/app/src/main/java/com/example/nova/DashboardTools.kt
+@@ -0,0 +1,162 @@
++package com.example.nova
++
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.widget.Toast
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.appcompat.app.AlertDialog
++import org.json.JSONObject
++
++/** A portable set of preferences. No server details, identifiers or profile credentials. */
++internal data class HomeOptions(
++    val black: Boolean, val economy: Boolean, val chart: Boolean, val profiles: Boolean,
++    val sharing: Boolean, val reconnect: Boolean, val updates: Boolean,
++    val details: Boolean, val compact: Boolean,
++) {
++    fun json() = JSONObject().put("format", "nova-community-settings-1")
++        .put("black", black).put("economy", economy).put("chart", chart)
++        .put("profiles", profiles).put("sharing", sharing).put("reconnect", reconnect)
++        .put("updates", updates).put("details", details).put("compact", compact)
++
++    companion object {
++        fun parse(json: JSONObject): HomeOptions {
++            require(json.optString("format") == "nova-community-settings-1")
++            fun flag(name: String) = json.get(name) as Boolean
++            return HomeOptions(flag("black"), flag("economy"), flag("chart"), flag("profiles"),
++                flag("sharing"), flag("reconnect"), flag("updates"), flag("details"), flag("compact"))
++        }
++    }
++}
++
++internal class DashboardTools(
++    private val activity: MainActivity, private val data: ClientData,
++    private val changed: () -> Unit,
++) {
++    private val prefs = activity.getSharedPreferences("nova_dashboard", Context.MODE_PRIVATE)
++    fun current() = HomeOptions(
++        prefs.getBoolean("black", false), prefs.getBoolean("economy", false),
++        prefs.getBoolean("chart", true), prefs.getBoolean("profiles", true),
++        prefs.getBoolean("sharing", true), data.getAutoReconnect(), data.getAutoAppUpdate(),
++        data.isNotificationDetailsEnabled(), data.isNotificationCollapsed()
++    )
++    private fun save(value: HomeOptions, restore: Boolean = false) {
++        prefs.edit().putBoolean("black", value.black).putBoolean("economy", value.economy)
++            .putBoolean("chart", value.chart).putBoolean("profiles", value.profiles)
++            .putBoolean("sharing", value.sharing).apply()
++        if (restore) {
++            data.setAutoReconnect(value.reconnect)
++            data.setAutoAppUpdate(value.updates)
++            data.setNotificationDetailsEnabled(value.details)
++            data.setNotificationCollapsed(value.compact)
++            AppUpdateManager.syncSchedule(activity)
++        }
++        changed()
++    }
++
++    private fun toast(text: String) = Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
++    private fun main(block: () -> Unit) = activity.runOnUiThread {
++        if (!activity.isDestroyed && !activity.isFinishing) block()
++    }
++
++    private val write = activity.registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
++        if (uri == null) return@registerForActivityResult
++        val json = current().json().toString(2)
++        kotlin.concurrent.thread(name = "NovaSettingsWrite") {
++            val ok = runCatching {
++                checkNotNull(activity.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use { it.write(json) }
++            }.isSuccess
++            main { toast(if (ok) "Настройки сохранены" else "Не удалось записать файл") }
++        }
++    }
++    private val read = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
++        if (uri == null || uri.scheme != "content") return@registerForActivityResult
++        kotlin.concurrent.thread(name = "NovaSettingsRead") {
++            val value = runCatching {
++                checkNotNull(activity.contentResolver.openInputStream(uri)).bufferedReader().use { input ->
++                    val text = StringBuilder()
++                    while (text.length < 8192) {
++                        val c = input.read()
++                        if (c < 0) break
++                        text.append(c.toChar())
++                    }
++                    require(text.length < 8192)
++                    HomeOptions.parse(JSONObject(text.toString()))
++                }
++            }.getOrNull()
++            main {
++                if (value == null) toast("Нужен файл настроек Nova Community")
++                else AlertDialog.Builder(activity).setTitle("Восстановить настройки?")
++                    .setMessage("Будут заменены оформление главной, автоподключение после обрыва, проверка обновлений и вид уведомлений. Профили останутся прежними.")
++                    .setPositiveButton("Восстановить") { _, _ -> save(value, true); toast("Готово") }
++                    .setNegativeButton("Отмена", null).show()
++            }
++        }
++    }
++
++    private fun customize() {
++        val value = current()
++        val flags = booleanArrayOf(value.black, value.economy, value.chart, value.profiles, value.sharing)
++        AlertDialog.Builder(activity).setTitle("Главный экран").setMultiChoiceItems(
++            arrayOf("Чёрный фон AMOLED", "Экономия заряда · реже обновлять экран", "График загрузки",
++                "Плитки профилей", "Плитка раздачи на ПК"), flags
++        ) { _, index, checked -> flags[index] = checked }
++            .setPositiveButton("Применить") { _, _ ->
++                save(value.copy(black = flags[0], economy = flags[1], chart = flags[2],
++                    profiles = flags[3], sharing = flags[4]))
++            }.setNegativeButton("Отмена", null).show()
++    }
++
++    fun show() {
++        val actions = listOf<Pair<String, () -> Unit>>(
++            "Оформление и плитки" to { customize() },
++            "Добавить виджет VPN" to {
++                if (!NovaWidgetProvider.requestPin(activity)) toast("Удерживай свободное место на рабочем столе и выбери «Виджеты» → Nova")
++            },
++            "Трафик приложений в Android" to {
++                val opened = listOf("android.settings.DATA_USAGE_SETTINGS", "android.settings.WIRELESS_SETTINGS")
++                    .any { runCatching { activity.startActivity(Intent(it)) }.isSuccess }
++                if (!opened) toast("Открой раздел расхода трафика в настройках Android")
++            },
++            "Сохранить настройки без профилей" to { write.launch("Nova-settings.json") },
++            "Восстановить настройки" to { read.launch(arrayOf("application/json", "text/plain")) },
++            "Все настройки Nova" to { activity.startActivity(Intent(activity, SettingsActivity::class.java)) }
++        )
++        AlertDialog.Builder(activity).setTitle("Настройки").setItems(actions.map { it.first }.toTypedArray()) { _, i ->
++            runCatching { actions[i].second() }.onFailure { toast("Действие недоступно на этом устройстве") }
++        }.setNegativeButton("Закрыть", null).show()
++    }
++
++    fun updates() {
++        val progress = AppUpdateManager.getDownloadProgress(activity)
++        val ready = progress.state == UpdateDownloadProgress.State.READY
++        val loading = progress.state == UpdateDownloadProgress.State.DOWNLOADING || progress.state == UpdateDownloadProgress.State.PAUSED
++        val version = if (ready || loading) progress.version else AppUpdateManager.getAvailableUpdateVersion(activity)
++        val dialog = AlertDialog.Builder(activity).setTitle("Nova Community")
++            .setMessage(listOf("Установлена ${BuildConfig.VERSION_NAME}", progress.statusLabel,
++                if (version.isNotBlank()) "Выпуск $version" else "", CommunityReleases.notes(activity, version))
++                .filter { it.isNotBlank() }.joinToString("\n\n"))
++            .setNeutralButton("Все выпуски") { _, _ ->
++                runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CommunityReleases.PAGE))) }
++                    .onFailure { toast("Браузер недоступен") }
++            }.setNegativeButton("Закрыть", null)
++        when {
++            ready -> dialog.setPositiveButton("Установить") { _, _ -> AppUpdateManager.installReadyUpdate(activity) }
++            loading -> dialog.setPositiveButton("Остановить") { _, _ -> AppUpdateManager.cancelUserDownload(activity) }
++            progress.isBusy -> Unit
++            version.isNotBlank() -> dialog.setPositiveButton("Скачать") { _, _ ->
++                if (!AppUpdateManager.startUserRequestedDownload(activity)) toast("Не удалось начать загрузку. Проверь сеть и режим VPN.")
++            }
++            else -> dialog.setPositiveButton("Проверить") { _, _ ->
++                kotlin.concurrent.thread(name = "NovaCommunityCheck") {
++                    val result = runCatching { AppUpdateManager.performManualUpdateCheck(activity.applicationContext, false) }.getOrNull()
++                    main {
++                        if (result?.kind == ManualUpdateCheckResult.Kind.UPDATE_AVAILABLE) updates()
++                        else toast(result?.message?.ifBlank { null } ?: "Не удалось проверить обновления")
++                    }
++                }
++            }
++        }
++        dialog.show()
++    }
++}
+diff --git a/app/src/main/java/com/example/nova/DnsTunnelProcess.kt b/app/src/main/java/com/example/nova/DnsTunnelProcess.kt
+index 50e6953..6918412 100644
+--- a/app/src/main/java/com/example/nova/DnsTunnelProcess.kt
++++ b/app/src/main/java/com/example/nova/DnsTunnelProcess.kt
+@@ -35,14 +35,12 @@ import java.util.concurrent.atomic.AtomicReference
+  * приём, которым живут Opera и tor, и та же причина, по которой он обязателен
+  * (G154).
+  */
+-object DnsTunnelProcess : StormDnsEngine("dnstunnel") {
++object DnsTunnelProcess {
+     const val BINARY = "libstormdns.so"
+-}
+-
+-open class StormDnsEngine internal constructor(private val directoryName: String) {
++    private const val directoryName = "dnstunnel"
+ 
+     /** Имя исполняемого файла в каталоге родных библиотек. */
+-    private val binaryName = DnsTunnelProcess.BINARY
++    private const val binaryName = BINARY
+ 
+     /**
+      * Сколько ждём готовности.
+diff --git a/app/src/main/java/com/example/nova/NovaBootReceiver.kt b/app/src/main/java/com/example/nova/NovaBootReceiver.kt
+index e0506a5..aba33d4 100644
+--- a/app/src/main/java/com/example/nova/NovaBootReceiver.kt
++++ b/app/src/main/java/com/example/nova/NovaBootReceiver.kt
+@@ -29,6 +29,16 @@ class NovaBootReceiver : BroadcastReceiver() {
+         // восстановления туннеля: подъём VPN занимает секунды, а экран должен
+         // появиться сразу, иначе обновление выглядит как «ничего не произошло».
+         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
++            // Remove only the retired reader's notification channel and generated files.
++            if (android.os.Build.VERSION.SDK_INT >= 26) runCatching {
++                appContext.getSystemService(android.app.NotificationManager::class.java)
++                    ?.deleteNotificationChannel("standalone_proxy")
++            }
++            val oldProxy = java.io.File(appContext.filesDir, "standalone-dns")
++            for (file in listOf("client_config.toml", "client_resolvers.txt")) {
++                java.io.File(oldProxy, file).delete()
++            }
++            oldProxy.delete()
+             AppUpdateManager.onPackageReplaced(appContext)
+         }
+ 
+diff --git a/app/src/main/java/com/example/nova/NovaVpnService.kt b/app/src/main/java/com/example/nova/NovaVpnService.kt
+index 60b5895..2e7208b 100644
+--- a/app/src/main/java/com/example/nova/NovaVpnService.kt
++++ b/app/src/main/java/com/example/nova/NovaVpnService.kt
+@@ -298,7 +298,12 @@ class NovaVpnService : OperaNativeVpnService() {
+     private var lastRestrictedMobileDetected = false
+     private val connectGeneration = AtomicInteger(0)
+     private val probeClient = TunnelHealthProber.client()
+-    private val healthProber = TunnelHealthProber()
++    private val healthProber = TunnelHealthProber(onProgress = { bytes ->
++        if (currentState != STATE_CONNECTED) {
++            RouteStore.update(this, "probe" to "READING", "bytes" to bytes, "first" to null)
++        }
++    })
++    @Volatile private var sessionWasUp = false
+     private val probeRevision = AtomicInteger()
+     @Volatile private var frozenGeneration = -1
+     @Volatile private var verifiedProbe: ProbeReceipt? = null
+@@ -349,6 +354,7 @@ class NovaVpnService : OperaNativeVpnService() {
+             else -> "Другая сеть"
+         }
+         RouteStore.update(this, "network" to kind, "survey" to survey.mode.name,
++            "surveyAt" to System.currentTimeMillis(),
+             "hosts" to org.json.JSONObject().apply { survey.readings.forEach { put(it.target.host, it.outcome.name) } })
+         if (network != null && cm?.getNetworkCapabilities(network)?.hasTransport(
+                 android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+@@ -2650,6 +2656,21 @@ class NovaVpnService : OperaNativeVpnService() {
+         if (state == STATE_CONNECTED && currentBackendLabel != BACKEND_TURN) releaseTurnGuard()
+         if (state == STATE_STOPPED && (explicitStopRequested || isUserStopped)) releaseTurnGuard()
+         if (previousState != state) {
++            if (state == STATE_CONNECTED) {
++                sessionWasUp = true
++                val uid = applicationInfo.uid
++                RouteStore.update(this, "baseRx" to TrafficStats.getUidRxBytes(uid),
++                    "baseTx" to TrafficStats.getUidTxBytes(uid), "since" to SystemClock.elapsedRealtime(),
++                    "deadline" to null, "lastFreeze" to null, "failed" to null)
++                RouteStore.record(this, RouteJournal.Event.UP)
++                RouteJournal.alert(this, false)
++            } else if (state == STATE_STOPPED) {
++                if (sessionWasUp && !explicitStopRequested && !isUserStopped && !suppressSessionRestore) {
++                    if (previousState == STATE_CONNECTED) RouteStore.record(this, RouteJournal.Event.DROPPED)
++                    RouteJournal.alert(this, true)
++                }
++                sessionWasUp = false
++            }
+             logSessionStateChange(previousState, state, transportBeforeChange, noticeBeforeChange)
+             // Кнопка в шторке следует состоянию, а не факту существования службы.
+             refreshTunnelNotification()
+@@ -3332,7 +3353,8 @@ class NovaVpnService : OperaNativeVpnService() {
+         dnsRouteProfileId = null
+         if (replacing == null) {
+             restrictedStep = false
+-            RouteStore.update(this, "step" to null, "reason" to null, "failed" to null, "lastFreeze" to null)
++            RouteStore.update(this, "step" to null, "reason" to null, "failed" to null, "lastFreeze" to null,
++                "attempt" to null, "total" to null, "deadline" to null, "dnsProfile" to null, "lastIssue" to null)
+         }
+         refreshNetworkSurvey()
+         invalidateHealthProbe()
+@@ -6398,6 +6420,7 @@ class NovaVpnService : OperaNativeVpnService() {
+             var mode = currentCascadeMode()
+             var chain = cascadeSteps(mode)
+             var position = 0
++            var skipped = 0
+             while (true) {
+                 if (isUserStopped || explicitStopRequested || connectGeneration.get() != generation) return
+                 val latest = CascadePolicy.effective(mode, currentCascadeMode())
+@@ -6405,6 +6428,7 @@ class NovaVpnService : OperaNativeVpnService() {
+                     mode = latest
+                     chain = cascadeSteps(mode)
+                     position = 0
++                    skipped = 0
+                 }
+                 if (!isConnectGenerationCurrent(generation)) return
+                 if (chain.isEmpty()) {
+@@ -6421,18 +6445,21 @@ class NovaVpnService : OperaNativeVpnService() {
+                     RouteStore.update(this, "reason" to "Туннель закрыт. Повторная попытка через 20 секунд.")
+                     Thread.sleep(20_000)
+                     position = 0
++                    skipped = 0
+                     continue
+                 }
+                 val step = chain[position++]
+                 val chip = step.chip
+                 restrictedStep = mode == WhitelistDetector.Mode.WHITELIST
+                 LocalAppProxyManager.restrictRoute(if (restrictedStep) 0 else null)
++                val skip = autoChainSkipReason(chip, clientData)
+                 RouteStore.update(this, "restricted" to restrictedStep, "gateway" to false, "step" to chip,
+-                    "attempt" to position, "total" to chain.size, "reason" to null, "failed" to null, "dnsProfile" to null)
++                    "attempt" to position - skipped, "total" to chain.size - skipped, "deadline" to null,
++                    "reason" to skip, "failed" to null, "dnsProfile" to null)
+                 broadcastState(STATE_CONNECTING)
+-                val skip = autoChainSkipReason(chip, clientData)
+                 if (skip != null) {
+-                    RouteStore.update(this, "reason" to skip)
++                    skipped++
++                    RouteStore.record(this, RouteJournal.Event.SKIP)
+                     LogManager.log("Авто: ${chip.uppercase()} пропущен — $skip.")
+                     continue
+                 }
+@@ -6444,6 +6471,7 @@ class NovaVpnService : OperaNativeVpnService() {
+                 // if the first control host fails before any data is transferred.
+                 val budget = if (chip == "dns") AUTO_STEP_BUDGET_MS + TunnelHealthProber.DNS_TIMEOUT_MS else AUTO_STEP_BUDGET_MS
+                 val deadline = SystemClock.elapsedRealtime() + budget
++                RouteStore.update(this, "deadline" to deadline)
+                 LogManager.log("Авто: шаг $position/${chain.size} — ${chip.uppercase()}, до ${budget / 1000} с.")
+                 val worker = startSafeServiceThread("NovaAuto-$chip") {
+                     if (chip == "dns" && restrictedStep) {
+@@ -6476,7 +6504,14 @@ class NovaVpnService : OperaNativeVpnService() {
+                     outcome == AutoStepResult.TIMEOUT -> "Транспорт не ответил вовремя."
+                     else -> "Предыдущий транспорт перестал передавать данные."
+                 }
+-                RouteStore.update(this, "reason" to reason)
++                val event = when {
++                    outcome == AutoStepResult.RECLASSIFIED -> RouteJournal.Event.CHANGED
++                    else -> RouteJournal.outcome(RouteStore.snapshot(this).optString("probe"),
++                        outcome == AutoStepResult.TIMEOUT, currentState == STATE_CONNECTED)
++                }
++                RouteStore.record(this, event)
++                RouteStore.update(this, "reason" to reason, "deadline" to null,
++                    "lastIssue" to ("${RouteJournal.name(chip)} · ${event.label}"))
+                 generation = beginConnectGeneration(replacing = stepGeneration)
+                 if (generation < 0) return
+                 try {
+@@ -6490,6 +6525,7 @@ class NovaVpnService : OperaNativeVpnService() {
+                         mode = CascadePolicy.effective(mode, currentCascadeMode())
+                         chain = cascadeSteps(mode)
+                         position = 0
++                        skipped = 0
+                         continue
+                     }
+                     AutoStepResult.ABORTED -> return
+@@ -10838,7 +10874,7 @@ class NovaVpnService : OperaNativeVpnService() {
+         val plan = resolveDnsTunnelPlan(profileId) ?: return false
+         val profile = plan.profile
+         if (restrictedStep) RouteStore.update(this, "dnsProfile" to profile.name,
+-            "reason" to "Проверяем DNS-профиль и передачу 36 КБ.")
++            "reason" to "Запускаем DNS-туннель…")
+         val endpoint = plan.endpoint
+         val resolvers = plan.resolvers
+ 
+@@ -10991,6 +11027,7 @@ class NovaVpnService : OperaNativeVpnService() {
+             TunnelHealthProber.Status.BAD_RESPONSE -> {
+                 if (isUserStopped || !isConnectGenerationCurrent(generation)) return false
+                 invalidateHealthProbe() // advances to the other control host
++                RouteStore.update(this, "reason" to "Проверяем второй контрольный сервер…")
+                 hasLocalSocksConnectivity(port, generation)
+             }
+             else -> false
+diff --git a/app/src/main/java/com/example/nova/ReaderActivity.kt b/app/src/main/java/com/example/nova/ReaderActivity.kt
+deleted file mode 100644
+index 0a90de1..0000000
+--- a/app/src/main/java/com/example/nova/ReaderActivity.kt
++++ /dev/null
+@@ -1,213 +0,0 @@
+-package com.example.nova
+-
+-import android.content.ActivityNotFoundException
+-import android.content.Intent
+-import android.net.Uri
+-import android.os.Bundle
+-import android.text.InputType
+-import android.view.View
+-import android.widget.*
+-import androidx.activity.OnBackPressedCallback
+-import androidx.appcompat.app.AppCompatActivity
+-import androidx.core.view.ViewCompat
+-import androidx.core.view.WindowInsetsCompat
+-import okhttp3.Call
+-import okhttp3.HttpUrl
+-import java.io.IOException
+-import java.util.concurrent.Executors
+-import java.util.concurrent.atomic.AtomicLong
+-import java.util.concurrent.atomic.AtomicReference
+-
+-class ReaderActivity : AppCompatActivity() {
+-    private val worker = Executors.newSingleThreadExecutor()
+-    private val generation = AtomicLong()
+-    private val request = AtomicReference<Call?>()
+-    private val history = ArrayDeque<ReaderPage>()
+-    private lateinit var content: LinearLayout
+-    private lateinit var address: EditText
+-    private lateinit var proxy: RadioButton
+-    private lateinit var result: TextView
+-    private lateinit var cancel: Button
+-    private var busy = false
+-
+-    override fun onCreate(savedInstanceState: Bundle?) {
+-        super.onCreate(savedInstanceState)
+-        val panel = LinearLayout(this).apply {
+-            orientation = LinearLayout.VERTICAL
+-            val pad = (16 * resources.displayMetrics.density).toInt()
+-            setPadding(pad, pad, pad, pad)
+-            isFocusableInTouchMode = true
+-        }
+-        val scroll = ScrollView(this).apply { addView(panel) }
+-        setContentView(scroll)
+-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, ins ->
+-            val b = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+-            v.setPadding(b.left,b.top,b.right,b.bottom)
+-            ins
+-        }
+-        panel.addView(label("Без VPN", 25))
+-        val status = label("", 17)
+-        status.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+-        panel.addView(status)
+-        val toggle = button("Запустить DNS-прокси") {
+-            if (StandaloneProxyService.status.value?.running == true) StandaloneProxyService.stop(this)
+-            else StandaloneProxyService.start(this)
+-        }
+-        panel.addView(toggle)
+-        val hint = label("", 15)
+-        hint.setTextIsSelectable(true)
+-        panel.addView(hint)
+-        val telegram = button("Настроить Telegram") {
+-            val port = StandaloneProxyService.status.value?.port
+-            if (port != null) {
+-                val link = Uri.parse("tg://socks").buildUpon()
+-                    .appendQueryParameter("server", "127.0.0.1")
+-                    .appendQueryParameter("port", port.toString()).build()
+-                try { startActivity(Intent(Intent.ACTION_VIEW, link)) }
+-                catch (_: ActivityNotFoundException) {
+-                    Toast.makeText(this, "Telegram не найден. Параметры для ручного ввода указаны выше.", Toast.LENGTH_LONG).show()
+-                }
+-            }
+-        }
+-        telegram.visibility = View.GONE
+-        panel.addView(telegram)
+-        panel.addView(label("Читать страницу или RSS", 21))
+-        val routes = RadioGroup(this)
+-        val direct = RadioButton(this).apply { id = View.generateViewId(); text = "Напрямую • сайт, зеркало или RSS" }
+-        proxy = RadioButton(this).apply { id = View.generateViewId(); text = "Через DNS-прокси Nova" }
+-        routes.addView(direct)
+-        routes.addView(proxy)
+-        routes.check(if (savedInstanceState?.getBoolean("dns") == true) proxy.id else direct.id)
+-        panel.addView(routes)
+-        address = EditText(this).apply {
+-            setSingleLine()
+-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+-            this.hint = "HTTPS-адрес"
+-            setText(savedInstanceState?.getString("url").orEmpty())
+-        }
+-        panel.addView(address)
+-        panel.addView(button("Открыть") { openAddress() })
+-        panel.addView(button("Попробовать RSS ТАСС") {
+-            address.setText("https://tass.ru/rss/v2.xml")
+-            openAddress()
+-        })
+-        cancel = button("Отменить загрузку") { stopLoad("Загрузка отменена.") }
+-        cancel.visibility = View.GONE
+-        panel.addView(cancel)
+-        result = label("", 16)
+-        result.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+-        panel.addView(result)
+-        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+-        panel.addView(content)
+-        StandaloneProxyService.status.observe(this) { state ->
+-            telegram.visibility = if (state.port == null) View.GONE else View.VISIBLE
+-            status.text = state.message
+-            toggle.text = if (state.running) "Остановить DNS-прокси" else "Запустить DNS-прокси"
+-            hint.text = state.port?.let {
+-                "В приложении с поддержкой SOCKS5 укажи сервер 127.0.0.1 и порт $it. Логин и пароль оставь пустыми. Если есть настройка DNS через прокси, включи её. Прокси продолжит работать после сворачивания Nova."
+-            } ?: "Для чтения доступной ленты сразу выбери «Напрямую». Для других приложений с настройкой SOCKS5 запусти DNS-прокси."
+-            if (busy && proxy.isChecked && state.port == null) stopLoad("Прокси остановлен.")
+-        }
+-        routes.setOnCheckedChangeListener { _, _ -> stopLoad("Нажми «Открыть», чтобы загрузить через выбранный маршрут.") }
+-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+-            override fun handleOnBackPressed() {
+-                if (busy) stopLoad("Загрузка отменена.")
+-                else if (history.size > 1) {
+-                    history.removeLast()
+-                    show(history.last())
+-                } else finish()
+-            }
+-        })
+-    }
+-
+-    private fun label(value: String, size: Int) = TextView(this).apply { text = value; textSize = size.toFloat() }
+-    private fun button(title: String, action: () -> Unit) = Button(this).apply {
+-        text = title
+-        isAllCaps = false
+-        setOnClickListener { action() }
+-    }
+-    private fun openAddress() {
+-        val raw = address.text.toString().trim()
+-        val url = if (raw.isEmpty()) null else ReaderHttp.https(if ("://" in raw) raw else "https://$raw")
+-        if (url == null) address.error = "Нужен HTTPS-адрес без логина и пароля." else load(url)
+-    }
+-    private fun load(url: HttpUrl) {
+-        stopLoad("")
+-        val port = if (proxy.isChecked) StandaloneProxyService.status.value?.port ?: run {
+-            result.text = "Запусти DNS-прокси и дождись появления порта."
+-            return
+-        } else null
+-        val id = generation.get()
+-        busy = true
+-        cancel.visibility = View.VISIBLE
+-        result.text = if (port == null) "Загружаем напрямую…" else "Загружаем через DNS-прокси…"
+-        worker.execute {
+-            val client = ReaderHttp.client(port)
+-            try {
+-                val page = ReaderHttp.fetch(client, url) { call ->
+-                    request.set(call)
+-                    if (generation.get() != id) call.cancel()
+-                }
+-                runOnUiThread {
+-                    if (generation.get() == id) {
+-                        remember(page)
+-                        result.text = if (port == null) "Страница получена напрямую." else "Страница получена через DNS-прокси."
+-                    }
+-                }
+-            } catch (e: Exception) {
+-                runOnUiThread {
+-                    if (generation.get() == id) {
+-                        val detail = if (e.javaClass == IOException::class.java && e.message?.firstOrNull()?.let { it in 'А'..'Я' } == true)
+-                            e.message else "Соединение не удалось или истекло время ожидания."
+-                        stopLoad((if (port == null) "Напрямую. " else "Через DNS-прокси. ") + detail)
+-                    }
+-                }
+-            } finally {
+-                request.set(null)
+-                client.connectionPool.evictAll()
+-            }
+-        }
+-    }
+-    private fun remember(page: ReaderPage) {
+-        if (history.size >= 6) history.removeFirst()
+-        history.addLast(page)
+-        show(page)
+-    }
+-    private fun show(page: ReaderPage) {
+-        stopLoad("")
+-        address.setText(page.url.toString())
+-        content.removeAllViews()
+-        content.addView(label(page.title, 22))
+-        content.addView(label(page.text, 17).apply { setTextIsSelectable(true) })
+-        for (link in page.links) {
+-            content.addView(button(link.title) {
+-                if (link.copy.isNotBlank()) {
+-                    val origin = link.url?.let { listOf(ReaderEntry("Открыть оригинал на ${it.host}", it)) }.orEmpty()
+-                    val heading = if (link.summary) "Анонс из ленты" else "Текст из ленты"
+-                    remember(ReaderPage(link.url ?: page.url, link.title, "$heading • ${page.url.host}\n\n${link.copy}", origin))
+-                } else if (link.url != null) load(link.url)
+-                else result.text = "Издатель передал только заголовок."
+-            })
+-        }
+-    }
+-    private fun stopLoad(message: String) {
+-        generation.incrementAndGet()
+-        request.getAndSet(null)?.cancel()
+-        busy = false
+-        cancel.visibility = View.GONE
+-        result.text = message
+-    }
+-    override fun onStop() {
+-        if (busy) stopLoad("Чтение приостановлено. Для повтора нажми «Открыть».")
+-        super.onStop()
+-    }
+-    override fun onDestroy() {
+-        worker.shutdownNow()
+-        super.onDestroy()
+-    }
+-    override fun onSaveInstanceState(state: Bundle) {
+-        state.putString("url", address.text.toString())
+-        state.putBoolean("dns", proxy.isChecked)
+-        super.onSaveInstanceState(state)
+-    }
+-}
+diff --git a/app/src/main/java/com/example/nova/ReaderPage.kt b/app/src/main/java/com/example/nova/ReaderPage.kt
+deleted file mode 100644
+index 2961bbe..0000000
+--- a/app/src/main/java/com/example/nova/ReaderPage.kt
++++ /dev/null
+@@ -1,95 +0,0 @@
+-package com.example.nova
+-
+-import okhttp3.Call
+-import okhttp3.HttpUrl
+-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+-import okhttp3.OkHttpClient
+-import okhttp3.Request
+-import org.jsoup.Jsoup
+-import org.jsoup.parser.Parser
+-import java.io.IOException
+-import java.net.InetSocketAddress
+-import java.net.Proxy
+-import java.util.concurrent.TimeUnit
+-
+-internal data class ReaderEntry(val title: String, val url: HttpUrl?, val copy: String = "", val summary: Boolean = false)
+-internal data class ReaderPage(val url: HttpUrl, val title: String, val text: String, val links: List<ReaderEntry>)
+-
+-internal object ReaderHttp {
+-    private const val MAX_BYTES = 640 * 1024
+-    private const val MAX_TEXT = 48_000
+-
+-    fun https(raw: String) = raw.toHttpUrlOrNull()?.takeIf {
+-        it.isHttps && it.encodedUsername.isEmpty() && it.encodedPassword.isEmpty()
+-    }
+-
+-    fun client(port: Int?): OkHttpClient {
+-        val proxy = if (port == null) Proxy.NO_PROXY else Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+-        return OkHttpClient.Builder().proxy(proxy).followRedirects(false).retryOnConnectionFailure(false)
+-            .connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(60, TimeUnit.SECONDS).build()
+-    }
+-
+-    fun fetch(client: OkHttpClient, first: HttpUrl, register: (Call) -> Unit): ReaderPage {
+-        var url = first
+-        repeat(6) {
+-            val call = client.newCall(Request.Builder().url(url).build())
+-            register(call)
+-            call.execute().use { response ->
+-                if (response.code in setOf(301, 302, 303, 307, 308)) {
+-                    url = response.header("Location")?.let(url::resolve)?.let { https(it.toString()) }
+-                        ?: throw IOException("Перенаправление за пределы HTTPS.")
+-                } else {
+-                    if (!response.isSuccessful) throw IOException("Сайт ответил HTTP ${response.code}.")
+-                    val body = response.body ?: throw IOException("Пустой ответ.")
+-                    val type = body.contentType()
+-                    val mime = type?.let { "${it.type}/${it.subtype}" }.orEmpty()
+-                    if (mime !in setOf("", "text/html", "application/xhtml+xml", "text/plain", "application/xml",
+-                            "text/xml", "application/rss+xml", "application/atom+xml")) throw IOException("Нужен текст или RSS.")
+-                    val source = body.source()
+-                    val truncated = source.request(MAX_BYTES + 1L)
+-                    val bytes = source.readByteArray(minOf(source.buffer.size, MAX_BYTES.toLong()))
+-                    val page = parse(url, mime, type?.charset()?.name(), bytes)
+-                    return if (truncated) page.copy(text = page.text + "\n\nПоказана часть ответа.") else page
+-                }
+-            }
+-        }
+-        throw IOException("Слишком много перенаправлений.")
+-    }
+-
+-    fun parse(url: HttpUrl, mime: String, charset: String?, bytes: ByteArray): ReaderPage {
+-        if (mime == "text/plain") return ReaderPage(url, url.host,
+-            bytes.toString(charset?.let { java.nio.charset.Charset.forName(it) } ?: Charsets.UTF_8).take(MAX_TEXT), emptyList())
+-        val prefix = bytes.decodeToString(0, minOf(512, bytes.size)).trimStart('\uFEFF',' ','\n','\t','\r')
+-        val xml = (mime.contains("xml") && mime != "application/xhtml+xml") ||
+-            listOf("<?xml", "<rss", "<feed", "<rdf:RDF").any { prefix.startsWith(it, true) }
+-        val doc = Jsoup.parse(bytes.inputStream(), charset, url.toString(), if (xml) Parser.xmlParser() else Parser.htmlParser())
+-        fun target(value: String): HttpUrl? = value.takeIf { it.isNotBlank() && !it.startsWith("#") }
+-            ?.let(url::resolve)?.let { https(it.toString()) }
+-        if (xml && doc.selectFirst("rss,feed,item,entry") != null) {
+-            val entries = doc.select("item,entry").take(40).map { entry ->
+-                val full = entry.children().firstOrNull { it.tagName() in setOf("content", "content:encoded") && it.hasText() }
+-                val embed = full ?: entry.selectFirst("description,summary")
+-                val anchor = entry.select("link").firstOrNull { it.attr("rel") in setOf("", "alternate") }
+-                val href = anchor?.attr("href")?.ifBlank { anchor.text() } ?: entry.selectFirst("guid")?.text().orEmpty()
+-                ReaderEntry(entry.selectFirst("title")?.text()?.take(200).orEmpty().ifBlank { "Публикация" },
+-                    target(href), embed?.let { Jsoup.parseBodyFragment(it.text()).text().take(MAX_TEXT) }.orEmpty(), full == null)
+-            }
+-            return ReaderPage(url, doc.selectFirst("channel > title,feed > title")?.text() ?: url.host,
+-                "Публикаций на экране: ${entries.size}", entries)
+-        }
+-        doc.select("script,style,noscript,iframe,form,nav,template,svg").remove()
+-        val main = doc.selectFirst("article") ?: doc.selectFirst("main") ?: doc.body()
+-        val links = linkedMapOf<HttpUrl, ReaderEntry>()
+-        fun add(label: String, href: String) {
+-            val link = target(href) ?: return
+-            if (links.size < 40) links.putIfAbsent(link, ReaderEntry(label.ifBlank { link.host }.take(200), link))
+-        }
+-        doc.select("head link[rel][href]").filter { it.attr("type").substringBefore(';').lowercase() in
+-            setOf("application/rss+xml","application/atom+xml") && "alternate" in it.attr("rel").lowercase().split(Regex("\\s+")) }
+-            .forEach { add("Лента • " + it.attr("title").ifBlank { url.host }, it.absUrl("href")) }
+-        main.select("a[href]").forEach { add(it.text(), it.absUrl("href")) }
+-        val paragraphs = main.select("h1,h2,h3,p,pre")
+-        val text = if (paragraphs.isEmpty()) main.text() else paragraphs.joinToString("\n\n") { it.text() }
+-        return ReaderPage(url, doc.title().ifBlank { url.host }, text.take(MAX_TEXT), links.values.toList())
+-    }
+-}
+diff --git a/app/src/main/java/com/example/nova/RouteDashboard.kt b/app/src/main/java/com/example/nova/RouteDashboard.kt
+index 07ca299..d582ef8 100644
+--- a/app/src/main/java/com/example/nova/RouteDashboard.kt
++++ b/app/src/main/java/com/example/nova/RouteDashboard.kt
+@@ -7,6 +7,11 @@ import android.graphics.Typeface
+ import android.graphics.drawable.GradientDrawable
+ import android.graphics.drawable.RippleDrawable
+ import android.graphics.drawable.StateListDrawable
++import android.os.SystemClock
++import android.text.SpannableString
++import android.text.Spanned
++import android.text.style.ForegroundColorSpan
++import android.text.style.RelativeSizeSpan
+ import android.os.Handler
+ import android.os.Looper
+ import android.text.InputType
+@@ -41,16 +46,41 @@ internal class RouteDashboard(
+     private val route = label(26, true)
+     private val probe = label(14)
+     private val reason = label(14)
+-    private val whiteTile = button("Белые списки")
++    private val metrics = label(15, true)
++    private val chart = SpeedChart(activity)
++    private val bars = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
++        max = TunnelHealthProber.SIZE
++    }
+     private val action = button("")
+-    private val mode = button("")
+-    private val inspect = button("Диагностика сети")
+-    private val details = label(15)
+-    private var expanded = false
++    private val modeButtons = listOf(button("Авто"), button("Только БС"), button("Бесплатный"))
++    private val network = label(13, true)
++    private val options = DashboardTools(activity, data) { refreshOptions() }
++    private var prefs = options.current()
++    private val grid = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
++    private val inspect = tile("Диагностика", "Сеть и журнал", R.drawable.ic_nova_log) { inspectNetwork() }
++    private val sharingTile = tile("Раздача на ПК", "Прокси и PAC", R.drawable.ic_nova_share) {
++        activity.startActivity(Intent(activity, LocalProxyActivity::class.java))
++    }
++    private val updates = button("Обновления")
++    private val details = label(15).apply { setTextIsSelectable(true); setLineSpacing(dp(3).toFloat(), 1f) }
++    private var inspector: AlertDialog? = null
++    private val card = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
++    private var inventory = ""
+     private var styleKey = ""
++    private var nextUpdateCheck = 0L
++    private var isResumed = false
+     private val task = object : Runnable {
+-        override fun run() { if (root.isShown) render(); handler.postDelayed(this, 1200) }
++        override fun run() {
++            if (!isResumed) return
++            if (root.isShown) render()
++            handler.postDelayed(this, when {
++                !root.isShown || prefs.economy -> 3000L
++                data.getServiceState() == NovaVpnService.STATE_CONNECTING -> 650L
++                else -> 1200L
++            })
++        }
+     }
++
+     private fun dp(px: Int) = (px * activity.resources.displayMetrics.density + .5f).toInt()
+     private fun shape(color: Int, outline: Int = border) = GradientDrawable().apply {
+         setColor(color); cornerRadius = dp(16).toFloat(); setStroke(dp(1), outline)
+@@ -73,11 +103,19 @@ internal class RouteDashboard(
+     private fun row(parent: LinearLayout, child: View, margin: Int = 10) {
+         parent.addView(child, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(margin) })
+     }
+-    private fun tile(title: String, description: String, click: () -> Unit) =
+-        button("$title\n$description").apply {
+-            minHeight = dp(76)
++    private fun tile(title: String, description: String, icon: Int, click: () -> Unit) =
++        button("").apply {
++            minHeight = dp(88)
++            textSize = 15f
+             gravity = Gravity.CENTER_VERTICAL or Gravity.START
+-            setPadding(dp(16), dp(12), dp(16), dp(12))
++            setPadding(dp(14), dp(14), dp(10), dp(14))
++            setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
++            compoundDrawablePadding = dp(10)
++            compoundDrawableTintList = ColorStateList.valueOf(Color.rgb(119,211,195))
++            text = SpannableString("$title\n$description").also {
++                it.setSpan(RelativeSizeSpan(.83f), title.length+1, it.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
++                it.setSpan(ForegroundColorSpan(muted), title.length+1, it.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
++            }
+             setOnClickListener { click() }
+         }
+ 
+@@ -93,7 +131,26 @@ internal class RouteDashboard(
+             group.addView(first, LinearLayout.LayoutParams(0, -1, 1f).apply { marginEnd = dp(8) })
+             group.addView(second, LinearLayout.LayoutParams(0, -1, 1f))
+         }
+-        row(page, group, 8)
++        row(grid, group, 8)
++    }
++
++    private fun refreshOptions() {
++        prefs = options.current()
++        root.setBackgroundColor(if (prefs.black) Color.BLACK else ink)
++        grid.removeAllViews()
++        val tiles = mutableListOf<View>(inspect)
++        if (prefs.sharing) tiles.add(sharingTile)
++        if (prefs.profiles) {
++            tiles.add(tile("Профили DNS", "Импорт и порядок", R.drawable.ic_nova_dns) {
++                activity.startActivity(Intent(activity, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_DNS_PROFILES, true))
++            })
++            tiles.add(tile("CDN и TURN", "Свои профили", R.drawable.ic_nova_key) { wizard() })
++        }
++        tiles.add(tile("Транспорты", "Все режимы", R.drawable.ic_nova_route) { advanced() })
++        tiles.add(tile("Настройки", "Вид и параметры", R.drawable.ic_nova_tune) { options.show() })
++        tiles.forEach { (it.parent as? ViewGroup)?.removeView(it) }
++        tiles.chunked(2).forEach { if (it.size == 2) tilePair(it.first(), it.last()) else row(grid, it.first(), 8) }
++        if (isResumed) render()
+     }
+ 
+     init {
+@@ -109,47 +166,81 @@ internal class RouteDashboard(
+             view.setPadding(bars.left,bars.top,bars.right,bars.bottom); insets
+         }
+         page.setPadding(dp(20),dp(22),dp(20),dp(32))
+-        row(page,label(34,true).apply { text = "Nova" },0)
+-        val card = LinearLayout(activity).apply {
+-            orientation = LinearLayout.VERTICAL; background = shape(surface)
+-            setPadding(dp(20),dp(18),dp(20),dp(18))
+-        }
+-        row(page,card,18); row(card,status,0); row(card,route,6); row(card,probe,8); row(card,reason,8)
+-        row(page,action,14); action.minHeight = dp(64)
++        val header = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
++        header.addView(label(32,true).apply { text = "Nova" }, LinearLayout.LayoutParams(0,-2,1f))
++        header.addView(network.apply { setTextColor(muted); gravity = Gravity.END })
++        row(page, header, 0)
++        card.setPadding(dp(18),dp(18),dp(18),dp(18))
++        row(page,card,16)
++        row(card,status,0); row(card,route,5); row(card,probe,7)
++        card.addView(bars, LinearLayout.LayoutParams(-1,dp(10)).apply { topMargin = dp(7) })
++        row(card,reason,6)
++        row(card,metrics,10)
++        chart.contentDescription = "График входящей скорости Nova"
++        card.addView(chart, LinearLayout.LayoutParams(-1,dp(40)).apply { topMargin = dp(8) })
++        row(page,action,14)
++        action.minHeight = dp(68)
++        action.textSize = 18f
++        action.setTypeface(Typeface.DEFAULT_BOLD)
++        action.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_nova_power,0,0,0)
++        action.compoundDrawableTintList = ColorStateList.valueOf(ink)
++        action.setPadding(dp(24),dp(10),dp(42),dp(10))
+         action.setOnClickListener {
+             it.animate().scaleX(.98f).scaleY(.98f).setDuration(80).withEndAction {
+                 it.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+             }.start()
+             connect()
+         }
+-        whiteTile.minHeight = dp(68)
+-        whiteTile.setOnClickListener {
+-            val wasRunning = sessionIsRunning()
+-            val changed = chooseMode(RouteStore.Choice.WHITELIST)
+-            if (!wasRunning) connect()
+-            else if (changed) SessionReapply.applyToLiveSession(activity, data)
+-            else connect()
+-            render()
++        val modes = LinearLayout(activity)
++        val narrow = activity.resources.configuration.screenWidthDp < 360 || activity.resources.configuration.fontScale > 1.15f
++        if (narrow) modes.orientation = LinearLayout.VERTICAL
++        modeButtons.forEachIndexed { index, item ->
++            item.textSize = 14f
++            item.setPadding(dp(4),dp(6),dp(4),dp(6))
++            item.minHeight = dp(48)
++            item.setOnClickListener {
++                val choice = RouteStore.Choice.values()[index]
++                val running = sessionIsRunning()
++                val changed = chooseMode(choice)
++                if (changed && running) SessionReapply.applyToLiveSession(activity, data)
++                else if (!running && choice == RouteStore.Choice.WHITELIST) connect()
++                render()
++            }
++            if (narrow) row(modes,item,4) else modes.addView(item,
++                LinearLayout.LayoutParams(0,-2,if (index == 2) 1.22f else 1f).apply { if (index > 0) marginStart = dp(5) })
+         }
+-        row(page, whiteTile)
+-        row(page,mode); mode.setOnClickListener { selectMode() }
+-        row(page, label(17, true).apply { text = "Маршруты и инструменты" }, 20)
+-        tilePair(tile("Профили DNS", "Импорт и порядок") {
+-            activity.startActivity(Intent(activity, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_DNS_PROFILES, true))
+-        }, tile("CDN и TURN", "Свои профили") { wizard() })
+-        tilePair(tile("Без VPN", "Читалка и SOCKS5") {
+-            activity.startActivity(Intent(activity, ReaderActivity::class.java))
+-        }, tile("Раздача на ПК", "Прокси и PAC") {
+-            activity.startActivity(Intent(activity, LocalProxyActivity::class.java))
+-        })
+-        tilePair(inspect.apply { setOnClickListener { expanded = !expanded; render() } },
+-            tile("Все транспорты", "Расширенные настройки") { advanced() })
+-        row(page,details); details.setTextIsSelectable(true)
++        row(page,modes,10)
++        row(page, label(18,true).apply { text = "Инструменты" }, 22)
++        row(page,grid,2)
++        if (BuildConfig.BUILD_TYPE == "community" && AppUpdateManager.isUpdaterEnabled) {
++            row(page,updates,12)
++            updates.setOnClickListener { options.updates() }
++        }
++        row(page,label(12).apply { text = "Nova  ·  ${BuildConfig.VERSION_NAME}"; gravity = Gravity.CENTER },16)
++        refreshOptions()
+         render()
+     }
+-    fun resume() { pause(); handler.post(task) }
+-    fun pause() { handler.removeCallbacks(task) }
+-    private val choices get() = arrayOf("Авто (умный)", "Только БС", "Бесплатный каскад")
++    fun resume() {
++        pause()
++        isResumed = true
++        nextUpdateCheck = 0
++        refreshInventory()
++        handler.post(task)
++    }
++    fun pause() { isResumed = false; handler.removeCallbacks(task) }
++    private fun refreshInventory() {
++        kotlin.concurrent.thread(name = "NovaProfileCount") {
++            val result = runCatching {
++                val cdn = data.enabledVlessProfileLinks().mapNotNull(VlessConfig::parse).count { RuCdnProfile.isMarked(it) }
++                val turn = if (TurnProcess.binary(activity).canExecute() && RouteStore.turn(activity) != null) 1 else 0
++                val dns = DnsProfileStore.read(activity).whitelistCandidates()
++                val own = dns.count { !it.builtIn }
++                val fallback = if (dns.any { it.builtIn }) " + встроенный" else ""
++                "CDN $cdn    ·    TURN $turn    ·    DNS $own$fallback"
++            }.getOrDefault("Не удалось прочитать список профилей")
++            handler.post { inventory = result }
++        }
++    }
+     private fun sessionIsRunning() = SessionReapply.isSessionLikelyActive(activity, data) ||
+         data.getServiceState() == NovaVpnService.STATE_CONNECTING
+ 
+@@ -164,74 +255,148 @@ internal class RouteDashboard(
+         return true
+     }
+ 
+-    private fun selectMode() {
+-        val selected = if (data.getExitRegionPreference() == "auto") RouteStore.choice(activity).ordinal else -1
+-        AlertDialog.Builder(activity).setTitle("Режим подключения").setSingleChoiceItems(choices,selected) { dlg, i ->
+-            if (chooseMode(RouteStore.Choice.values()[i]) && sessionIsRunning()) {
+-                SessionReapply.applyToLiveSession(activity, data)
+-            }
+-            dlg.dismiss()
+-            render()
+-        }.setNegativeButton("Закрыть",null).show()
+-    }
+-
+     private fun render() {
+         val live = RouteStore.snapshot(activity)
+         val state = data.getServiceState()
+         val active = state == NovaVpnService.STATE_CONNECTED
+         val pending = state == NovaVpnService.STATE_CONNECTING
+-        val whiteSelected = data.getExitRegionPreference() == "auto" && RouteStore.choice(activity) == RouteStore.Choice.WHITELIST
+-        val restricted = (live.optBoolean("restricted") || pending && whiteSelected) && (active || pending)
++        val selected = if (data.getExitRegionPreference() == "auto") RouteStore.choice(activity) else null
++        val white = selected == RouteStore.Choice.WHITELIST
++        val restricted = (active || pending) && (live.optBoolean("restricted") || pending && white)
+         val failed = !active && !pending && live.optBoolean("failed")
+-        val frozen = live.optString("probe") == "TSPU_FREEZE_DETECTED" ||
+-            (!active && System.currentTimeMillis() - live.optLong("lastFreeze") in 0..30_000L)
+-        val accent = when { frozen -> red; restricted -> amber; active -> green; else -> muted }
+-        status.text = when { failed -> "Подключение не удалось"; frozen -> "Передача остановилась"; active && restricted -> "Белый список • подключено"
+-            active -> "VPN подключён"; pending && restricted -> "Белый список • подключение"; pending -> "Подключение"; else -> "VPN выключен" }
+-        status.setTextColor(if (failed) red else accent)
+-        val step = when (live.optString("step")) { "ru-cdn" -> "RU CDN (XHTTP)"; "turn" -> "WebRTC / TURN"; "dns" -> "DNS-туннель"; else -> "" }
+-        route.text = when { active -> data.getServiceTransport().ifBlank { data.getServiceBackend() }
+-            pending && step.isNotBlank() && restricted -> step
+-            pending -> "Выбор транспорта"
+-            else -> "Нет активного маршрута" }
+-        probe.text = if ((active || pending) && live.has("probe")) buildString {
+-            append("Проба • ").append(live.optInt("bytes")).append(" Б")
+-            if (live.has("first")) append("  /  первый байт ").append(live.optLong("first")).append(" мс")
+-            if (live.optString("probe") != "HEALTHY") append("  /  не пройдена")
+-        } else if (pending) "Проверяем передачу данных…" else ""
+-        probe.visibility = if (probe.text.isEmpty()) View.GONE else View.VISIBLE
++        val frozen = (pending || active) && live.optString("probe") == "TSPU_FREEZE_DETECTED"
++        val accent = when { frozen || failed -> red; restricted || white -> amber; else -> green }
++        status.text = when {
++            failed -> "Подключение не удалось"
++            frozen -> "Передача остановилась"
++            active && restricted -> "Белые списки  ·  Подключено"
++            active -> "VPN подключён"
++            pending && restricted -> "Белые списки  ·  Подключение"
++            pending -> "Подключение"
++            else -> "VPN выключен"
++        }
++        status.setTextColor(if (active || pending || failed) accent else muted)
++        val step = live.optString("step")
++        network.text = if (active || pending) live.optString("network", "Определяем сеть") else "Community"
++        route.text = when {
++            active -> data.getServiceTransport().ifBlank { data.getServiceBackend() }
++            pending && step.isNotBlank() -> if (step == "dns") "DNS-туннель" else RouteJournal.name(step)
++            pending -> "Проверяем сеть"
++            failed -> "Связи нет"
++            white -> "Белые списки"
++            selected == RouteStore.Choice.AUTO -> "Автовыбор"
++            selected == RouteStore.Choice.FREE -> "Бесплатный каскад"
++            else -> "Ручной выбор"
++        }
++        val checking = live.optString("probe") == "READING"
++        probe.text = when {
++            pending && !checking && !live.has("probe") -> when (live.optString("survey")) {
++                "OFFLINE" -> "Ждём подключения к сети"
++                "CAPTIVE_PORTAL" -> "Войди в сеть Wi-Fi через браузер"
++                else -> live.optString("reason").ifBlank { "Выбираем маршрут…" }
++            }
++            active || pending -> DashboardMetrics.probe(live)
++            failed -> live.optString("lastIssue").ifBlank { "Проверь сеть и доступные профили" }
++            white -> inventory
++            selected == RouteStore.Choice.AUTO -> "Nova проверит сеть и выберет маршрут"
++            selected == RouteStore.Choice.FREE -> "WARP, MASQUE, Opera и Tor"
++            else -> "Маршрут выбран в разделе «Транспорты»"
++        }
++        probe.visibility = if (probe.text.isBlank()) View.GONE else View.VISIBLE
++        bars.visibility = if (pending) View.VISIBLE else View.GONE
++        bars.isIndeterminate = !checking
++        if (checking) bars.progress = live.optInt("bytes")
+         reason.text = when {
+-            failed && live.optBoolean("restricted") ->
+-                "Маршруты исчерпаны. Проверьте другой DNS-профиль или добавьте свой CDN / TURN."
+-            failed -> live.optString("reason")
+-            restricted -> listOfNotNull(
+-                live.optInt("attempt").takeIf { it > 0 && pending }?.let { "Попытка $it из ${live.optInt("total")}" },
+-                live.optString("dnsProfile").ifBlank { null },
+-                live.optString("reason").ifBlank { null }
+-            ).joinToString(" • ")
++            failed && live.optBoolean("restricted") -> "Доступные маршруты закончились. Подробности в диагностике."
++            pending -> listOf(
++                live.optInt("attempt").takeIf { it > 0 }?.let { "Попытка $it" }.orEmpty(),
++                live.optString("dnsProfile"),
++                DashboardMetrics.remaining(live.optLong("deadline"), SystemClock.elapsedRealtime())
++            ).filter { it.isNotBlank() }.joinToString("  ·  ")
++            active && restricted -> live.optString("dnsProfile")
+             else -> ""
+         }
+-        reason.visibility = if (reason.text.isEmpty()) View.GONE else View.VISIBLE
+-        whiteTile.text = when {
+-            whiteSelected && pending -> "Белые списки\nОстановить подключение"
+-            whiteSelected && active -> "Белые списки\nОтключить VPN"
+-            active || pending -> "Белые списки\nПереключить маршрут"
+-            else -> "Белые списки\nПодключиться"
++        reason.visibility = if (reason.text.isBlank()) View.GONE else View.VISIBLE
++        if (active) {
++            metrics.text = chart.sample(live, accent)
++            if (!prefs.chart) chart.visibility = View.GONE
++        } else {
++            chart.reset()
++            metrics.text = ""
++        }
++        metrics.visibility = if (metrics.text.isBlank()) View.GONE else View.VISIBLE
++        action.text = when {
++            active -> "Отключить VPN"
++            pending -> "Отменить"
++            failed -> "Повторить"
++            else -> "Подключить VPN"
+         }
+-        whiteTile.isEnabled = available()
+-        action.text = when { active -> "Отключить VPN"; pending -> "Остановить подключение"; else -> "Подключить VPN" }
+         action.isEnabled = available()
+-        val key = "$active/$restricted/$frozen/$whiteSelected"
++        action.alpha = if (action.isEnabled) 1f else .6f
++        val key = "$state/$accent/$selected"
+         if (key != styleKey) {
+             styleKey = key
+-            action.background = background(when { frozen -> red; restricted -> amber; else -> green })
++            card.background = shape(surface, if (pending || active || failed) accent else border)
++            action.background = background(accent)
+             action.setTextColor(ink)
+-            whiteTile.background = background(if (whiteSelected || restricted) amber else Color.rgb(70, 53, 26))
+-            whiteTile.setTextColor(if (whiteSelected || restricted) ink else Color.WHITE)
++            bars.progressTintList = ColorStateList.valueOf(accent)
++            bars.indeterminateTintList = ColorStateList.valueOf(accent)
++            modeButtons.forEachIndexed { index, button ->
++                val enabled = selected?.ordinal == index
++                val color = if (index == 1) amber else green
++                button.isSelected = enabled
++                button.setTextColor(if (enabled) color else muted)
++                button.background = background(if (!enabled) surface else if (index == 1) 0xff392912.toInt() else 0xff10372f.toInt())
++            }
+         }
+-        mode.text = if (data.getExitRegionPreference() == "auto") "Режим • " + choices[RouteStore.choice(activity).ordinal] else "Режим • ручной выбор"
+-        details.visibility = if (expanded) View.VISIBLE else View.GONE
+-        if (expanded) details.text = inspection(live)
++        modeButtons.forEach { it.isEnabled = action.isEnabled }
++        if (inspector?.isShowing == true) details.text = diagnosticText(live)
++        if (updates.parent != null && nextUpdateCheck <= SystemClock.elapsedRealtime()) {
++            val version = data.getLastUpdateVersion()
++            val ready = data.getDownloadedApkVersion()
++            val newer = AppUpdateManager.getAvailableUpdateVersion(activity)
++            updates.text = when {
++                ready.isNotEmpty() && ready == version && ready != BuildConfig.VERSION_NAME -> "Обновление · $ready"
++                newer.isNotBlank() -> "Доступна версия $newer"
++                else -> "Проверить обновления"
++            }
++            nextUpdateCheck = SystemClock.elapsedRealtime() + 10_000
++        }
++    }
++
++    private fun inspectNetwork() {
++        refreshInventory()
++        val scroll = ScrollView(activity)
++        (details.parent as? ViewGroup)?.removeView(details)
++        details.setPadding(dp(22),dp(8),dp(22),dp(12))
++        scroll.addView(details)
++        details.text = diagnosticText(RouteStore.snapshot(activity))
++        inspector = AlertDialog.Builder(activity).setTitle("Диагностика сети")
++            .setView(scroll).setPositiveButton("Готово", null)
++            .setNeutralButton("Поделиться") { _, _ ->
++                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
++                    .putExtra(Intent.EXTRA_TEXT, diagnosticText(RouteStore.snapshot(activity), true))
++                runCatching { activity.startActivity(Intent.createChooser(send, "Отчёт без личных данных")) }
++                    .onFailure { Toast.makeText(activity,"Нет приложения для отправки",Toast.LENGTH_SHORT).show() }
++            }.setOnDismissListener { inspector = null }.show()
++    }
++
++    private fun diagnosticText(live: JSONObject, exporting: Boolean = false) = buildString {
++        append("Nova ${BuildConfig.VERSION_NAME}\n")
++        if (!exporting) {
++            val carrier = runCatching {
++                activity.getSystemService(android.telephony.TelephonyManager::class.java)?.networkOperatorName
++            }.getOrNull()
++            if (!carrier.isNullOrBlank()) append("Оператор SIM · $carrier\n")
++        }
++        if (live.has("surveyAt")) {
++            val time = java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.ROOT)
++            append("Замер · ").append(time.format(java.util.Date(live.optLong("surveyAt")))).append("\n")
++        }
++        append(inspection(live))
++        DashboardMetrics.probe(live).takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
++        append("\n\nПрофили БС\n").append(inventory)
++        append("\n\nПоследние события\n").append(RouteJournal.summary(RouteStore.history(activity)))
+     }
+     private fun inspection(live: JSONObject) = buildString {
+         append(live.optString("network", "Тип сети пока неизвестен")).append(" • ")
+@@ -250,7 +415,7 @@ internal class RouteDashboard(
+                 "DNS_ERROR" -> "ошибка DNS"; "TLS_ERROR" -> "ошибка TLS"; "UNAVAILABLE" -> "недоступен"; else -> "нет замера"
+             }) }
+         }
+-        live.optString("reason").takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
++
+     }
+     private fun wizard() {
+         AlertDialog.Builder(activity).setTitle("Настройка маршрута").setItems(
+@@ -291,7 +456,7 @@ internal class RouteDashboard(
+                 }
+             }
+             if (result.isSuccess) {
+-                dialog.dismiss(); Toast.makeText(activity,"Профиль сохранён",Toast.LENGTH_SHORT).show()
++                dialog.dismiss(); refreshInventory(); Toast.makeText(activity,"Профиль сохранён",Toast.LENGTH_SHORT).show()
+             } else error.text = if (kind != 2 && result.exceptionOrNull() is IllegalArgumentException) result.exceptionOrNull()?.message else "Проверьте адрес и параметры профиля."
+         } }
+         dialog.show()
+diff --git a/app/src/main/java/com/example/nova/RouteJournal.kt b/app/src/main/java/com/example/nova/RouteJournal.kt
+new file mode 100644
+index 0000000..c9a525e
+--- /dev/null
++++ b/app/src/main/java/com/example/nova/RouteJournal.kt
+@@ -0,0 +1,95 @@
++package com.example.nova
++
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import androidx.core.app.NotificationCompat
++import org.json.JSONArray
++import org.json.JSONObject
++
++/** Only these codes and numbers cross the diagnostics/export boundary. */
++internal object RouteJournal {
++    const val LIMIT = 16
++    enum class Event(val label: String) {
++        UP("Подключено"), FAILED("Не удалось подключиться"), STALLED("Передача остановилась"),
++        TIMEOUT("Время вышло"), DROPPED("Связь прервалась"), SKIP("Нет активного профиля"),
++        CHANGED("Сеть изменилась"), SLOW("Не хватило скорости"), BAD("Контрольный ответ не прошёл проверку")
++    }
++
++    fun name(chip: String) = when (chip) {
++        "ru-cdn" -> "CDN · XHTTP"
++        "turn" -> "TURN"
++        "dns" -> "DNS"
++        "ru" -> "WARP AWG"
++        "masque" -> "WARP MASQUE"
++        "opera" -> "Opera"
++        "tor" -> "Tor"
++        "nova" -> "Nova"
++        "proton" -> "Proton"
++        else -> "VPN"
++    }
++
++    fun append(old: JSONArray, chip: String, event: Event, bytes: Int, time: Long): JSONArray {
++        val next = JSONArray()
++        for (i in (old.length() - LIMIT + 1).coerceAtLeast(0) until old.length()) {
++            old.optJSONObject(i)?.let { next.put(it) }
++        }
++        val safeChip = chip.takeIf { name(it) != "VPN" }.orEmpty()
++        return next.put(JSONObject().put("time", time).put("step", safeChip).put("event", event.name)
++            .put("bytes", bytes.coerceIn(0, TunnelHealthProber.SIZE)))
++    }
++
++    fun outcome(probe: String, timedOut: Boolean, connected: Boolean): Event = when {
++        probe == "TSPU_FREEZE_DETECTED" -> Event.STALLED
++        connected -> Event.DROPPED
++        timedOut || probe == "TIMEOUT" -> Event.TIMEOUT
++        probe == "SLOW" -> Event.SLOW
++        probe == "BAD_RESPONSE" -> Event.BAD
++        else -> Event.FAILED
++    }
++
++    fun summary(history: JSONArray): String {
++        var good = 0
++        var failed = 0
++        val rows = mutableListOf<String>()
++        val format = java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT)
++        for (i in history.length() - 1 downTo 0) {
++            val item = history.optJSONObject(i) ?: continue
++            val event = Event.values().firstOrNull { it.name == item.optString("event") } ?: continue
++            when (event) {
++                Event.UP -> good++
++                Event.CHANGED, Event.SKIP -> Unit
++                else -> failed++
++            }
++            val time = format.format(java.util.Date(item.optLong("time")))
++            val bytes = item.optInt("bytes").coerceIn(0, TunnelHealthProber.SIZE)
++            val size = if (bytes > 0) " · ${bytes / 1024} КБ" else ""
++            rows += "$time   ${name(item.optString("step"))} · ${event.label}$size"
++        }
++        if (rows.isEmpty()) return "Пока нет событий"
++        return "Успешно $good   •   Сбои $failed\n" + rows.joinToString("\n")
++    }
++
++    private const val ALERT = 7935
++    fun alert(context: Context, lost: Boolean) {
++        runCatching {
++            val manager = context.getSystemService(NotificationManager::class.java) ?: return
++            if (!lost) { manager.cancel(ALERT); return }
++            if (!manager.areNotificationsEnabled()) return
++            val channel = "nova_connection_lost"
++            if (Build.VERSION.SDK_INT >= 26) {
++                manager.createNotificationChannel(NotificationChannel(channel, "Обрыв VPN", NotificationManager.IMPORTANCE_DEFAULT))
++            }
++            val open = PendingIntent.getActivity(context, ALERT,
++                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
++                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
++            manager.notify(ALERT, NotificationCompat.Builder(context, channel)
++                .setSmallIcon(R.drawable.ic_nova_power).setContentTitle("Связь с VPN потеряна")
++                .setContentText("Открой Nova, чтобы проверить сеть и подключиться снова.")
++                .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build())
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/nova/RouteStore.kt b/app/src/main/java/com/example/nova/RouteStore.kt
+index 2fc994d..f560c9f 100644
+--- a/app/src/main/java/com/example/nova/RouteStore.kt
++++ b/app/src/main/java/com/example/nova/RouteStore.kt
+@@ -32,6 +32,18 @@ internal object RouteStore {
+             write(c, "live", data.toString().toByteArray())
+         }
+     }
++    fun history(c: Context) = runCatching { org.json.JSONArray(file(c, "history").readText()) }
++        .getOrElse { org.json.JSONArray() }
++
++    @Synchronized fun record(c: Context, event: RouteJournal.Event) {
++        runCatching {
++            val live = snapshot(c)
++            val bytes = if (event == RouteJournal.Event.SKIP) 0 else live.optInt("bytes")
++            val next = RouteJournal.append(history(c), live.optString("step"), event, bytes, System.currentTimeMillis())
++            write(c, "history", next.toString().toByteArray())
++        }
++    }
++
+     @Synchronized fun clear(c: Context) { file(c, "live").delete() }
+ 
+     private fun key(): SecretKey {
+diff --git a/app/src/main/java/com/example/nova/SettingsActivity.kt b/app/src/main/java/com/example/nova/SettingsActivity.kt
+index 3eddfba..875a034 100644
+--- a/app/src/main/java/com/example/nova/SettingsActivity.kt
++++ b/app/src/main/java/com/example/nova/SettingsActivity.kt
+@@ -5231,7 +5231,7 @@ class SettingsActivity : AppCompatActivity() {
+      */
+     private fun openDownloadPage() {
+ 
+-        val link = "https://nova.gratis/dl/nova-android"
++        val link = if (BuildConfig.BUILD_TYPE == "community") CommunityReleases.PAGE else "https://nova.gratis/dl/nova-android"
+ 
+         try {
+ 
+@@ -5259,7 +5259,7 @@ class SettingsActivity : AppCompatActivity() {
+             .setTitle(NovaLanguage.tr(this, "Скачать последнюю версию"))
+             .setItems(
+                 arrayOf(
+-                    NovaLanguage.tr(this, "С сайта"),
++                    if (BuildConfig.BUILD_TYPE == "community") "Открыть выпуски Community" else NovaLanguage.tr(this, "С сайта"),
+                     NovaLanguage.tr(this, "С GitHub"),
+                 )
+             ) { _, which ->
+diff --git a/app/src/main/java/com/example/nova/StandaloneProxyService.kt b/app/src/main/java/com/example/nova/StandaloneProxyService.kt
+deleted file mode 100644
+index 707e80b..0000000
+--- a/app/src/main/java/com/example/nova/StandaloneProxyService.kt
++++ /dev/null
+@@ -1,123 +0,0 @@
+-package com.example.nova
+-
+-import android.app.Notification
+-import android.app.NotificationChannel
+-import android.app.NotificationManager
+-import android.app.PendingIntent
+-import android.app.Service
+-import android.content.Context
+-import android.content.Intent
+-import android.net.ConnectivityManager
+-import android.os.Build
+-import android.os.Handler
+-import android.os.IBinder
+-import android.os.Looper
+-import androidx.core.app.NotificationCompat
+-import androidx.core.content.ContextCompat
+-import androidx.lifecycle.MutableLiveData
+-import java.util.concurrent.Executors
+-
+-internal data class ProxyStatus(val message: String, val running: Boolean = false, val port: Int? = null)
+-
+-class StandaloneProxyService : Service() {
+-    companion object {
+-        private const val CHANNEL = "standalone_proxy"
+-        private const val ID = 7934
+-        private const val STOP = "com.example.nova.STOP_LOOPBACK"
+-        private val worker = Executors.newSingleThreadExecutor()
+-        internal val status = MutableLiveData(ProxyStatus("Прокси выключен."))
+-        fun start(context: Context) {
+-            ContextCompat.startForegroundService(context, Intent(context, StandaloneProxyService::class.java))
+-        }
+-        fun stop(context: Context) {
+-            context.startService(Intent(context, StandaloneProxyService::class.java).setAction(STOP))
+-        }
+-    }
+-
+-    private val engine = StormDnsEngine("standalone-dns")
+-    private val main = Handler(Looper.getMainLooper())
+-    @Volatile private var stopped = false
+-    private var started = false
+-
+-    private fun notification(text: String): Notification {
+-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+-        val open = PendingIntent.getActivity(this, ID, Intent(this, ReaderActivity::class.java)
+-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
+-        val stop = PendingIntent.getService(this, ID, Intent(this, javaClass).setAction(STOP), flags)
+-        return NotificationCompat.Builder(this, CHANNEL)
+-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+-            .setContentTitle("Nova • прокси без VPN").setContentText(text)
+-            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+-            .addAction(0, "Остановить", stop).build()
+-    }
+-
+-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+-        if (intent?.action == STOP) {
+-            stopped = true
+-            status.value = ProxyStatus("Прокси выключен.")
+-            stopSelf()
+-            return START_NOT_STICKY
+-        }
+-        if (started) return START_NOT_STICKY
+-        started = true
+-        val manager = getSystemService(NotificationManager::class.java)
+-        if (Build.VERSION.SDK_INT >= 26) {
+-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "Прокси без VPN", NotificationManager.IMPORTANCE_LOW))
+-        }
+-        val waiting = "Ищем путь через встроенный DNS-профиль…"
+-        startForeground(ID, notification(waiting))
+-        status.value = ProxyStatus(waiting, true)
+-        worker.execute {
+-            var reason = "Прокси остановлен."
+-            try {
+-                val cm = getSystemService(ConnectivityManager::class.java)
+-                val net = cm.activeNetwork
+-                if (net == null) {
+-                    reason = "Нет активной сети."
+-                } else {
+-                    val profile = DnsServerFeed.builtInProfile(DnsServerFeed.current(this))
+-                    val endpoint = DnsProfileList().toEndpoint(profile)
+-                    val carriers = DnsServerFeed.directCarriers(this) {}.map { DnsTunnelResolver(DnsTunnelResolver.TYPE_UDP, it) }
+-                    val system = cm.getLinkProperties(net)?.dnsServers.orEmpty().mapNotNull { it.hostAddress }
+-                    val resolvers = DnsTunnelConfig.resolverOrder(system, endpoint.copy(extraResolvers = carriers + endpoint.extraResolvers))
+-                    if (stopped) return@execute
+-                    val port = engine.start(this, profile, resolvers, {}, { stopped || cm.activeNetwork != net }, preferredPort = 17781)
+-                    if (port > 0 && !stopped && cm.activeNetwork == net) {
+-                        main.post {
+-                            if (!stopped) {
+-                                val message = "SOCKS5 • 127.0.0.1:$port"
+-                                status.value = ProxyStatus(message, true, port)
+-                                manager.notify(ID, notification(message))
+-                            }
+-                        }
+-                        while (!stopped && engine.isRunning() && cm.activeNetwork == net) Thread.sleep(500)
+-                    }
+-                    reason = if (cm.activeNetwork != net) "Сеть сменилась. Запусти прокси снова."
+-                        else if (port == 0) "Не удалось запустить DNS-профиль в этой сети."
+-                        else "DNS-соединение завершилось."
+-                }
+-            } catch (_: Exception) {
+-                reason = "DNS-профиль недоступен. Проверь подключение и повтори."
+-            } finally {
+-                engine.stop {}
+-                main.post {
+-                    if (!stopped) {
+-                        stopped = true
+-                        status.value = ProxyStatus(reason)
+-                        stopSelf()
+-                    }
+-                }
+-            }
+-        }
+-        return START_NOT_STICKY
+-    }
+-
+-    override fun onDestroy() {
+-        if (!stopped) status.value = ProxyStatus("Прокси выключен.")
+-        stopped = true
+-        stopForeground(STOP_FOREGROUND_REMOVE)
+-        super.onDestroy()
+-    }
+-
+-    override fun onBind(intent: Intent?): IBinder? = null
+-}
+diff --git a/app/src/main/java/com/example/nova/TunnelHealthProber.kt b/app/src/main/java/com/example/nova/TunnelHealthProber.kt
+index fec568e..d94618d 100644
+--- a/app/src/main/java/com/example/nova/TunnelHealthProber.kt
++++ b/app/src/main/java/com/example/nova/TunnelHealthProber.kt
+@@ -20,6 +20,7 @@ internal class TunnelHealthProber(
+     private val sources: List<String> = controlSources,
+     private val expectedHash: String = "67b8982d7ce00a194b73d4a4c9bebb1b8fa1741b465b6414b2dabe07fad3a105",
+     private val timeoutMs: Long = 5_000,
++    private val onProgress: (Int) -> Unit = {},
+ ) {
+     enum class Status { HEALTHY, TSPU_FREEZE_DETECTED, SLOW, TIMEOUT, BAD_RESPONSE, NETWORK_ERROR, CANCELLED }
+     data class Result(val status: Status, val bytes: Int, val firstByteMs: Long?, val durationMs: Long)
+@@ -53,6 +54,7 @@ internal class TunnelHealthProber(
+         @Volatile private var lastProgress = -1L
+         @Volatile private var firstByte = -1L
+         @Volatile private var count = 0
++        private var reportedAt = 0L
+         @Volatile var result: Result? = null
+             private set
+         @Volatile var observed = false
+@@ -129,6 +131,10 @@ internal class TunnelHealthProber(
+                                 lastProgress = now()
+                                 count += read
+                                 digest.update(buffer, 0, read)
++                                if (count < SIZE && (reportedAt == 0L || lastProgress - reportedAt >= 450L)) {
++                                    reportedAt = lastProgress
++                                    report(this@Flight, count)
++                                }
+                             }
+                             val hash = digest.digest().joinToString("") { b -> "%02x".format(b) }
+                             finish(when {
+@@ -183,7 +189,15 @@ internal class TunnelHealthProber(
+         }
+         previous?.cancel()
+         activeKey = key
+-        return Flight(client, sources[source], slowDns).also { active = it; it.start() }
++        return Flight(client, sources[source], slowDns).also {
++            active = it
++            onProgress(0)
++            it.start()
++        }
++    }
++
++    @Synchronized private fun report(flight: Flight, count: Int) {
++        if (flight === active && flight.result == null) onProgress(count)
+     }
+ 
+     @Synchronized fun owns(flight: Flight) = active === flight
+diff --git a/app/src/test/java/com/example/nova/CommunityDashboardTest.kt b/app/src/test/java/com/example/nova/CommunityDashboardTest.kt
+new file mode 100644
+index 0000000..44b178c
+--- /dev/null
++++ b/app/src/test/java/com/example/nova/CommunityDashboardTest.kt
+@@ -0,0 +1,98 @@
++package com.example.nova
++
++import org.json.JSONArray
++import org.json.JSONObject
++import org.junit.Assert.*
++import org.junit.Test
++
++class CommunityDashboardTest {
++    private val version = "1.35.2-community.4"
++    private val digest = "abcdef12".repeat(8)
++    private fun asset(suffix: String) = JSONObject().apply {
++        val name = "Nova-Android-$version$suffix.apk"
++        put("name", name)
++        put("state", "uploaded")
++        put("digest", "sha256:$digest")
++        put("browser_download_url", "https://github.com/Dizzelimon/Nova-Android/releases/download/v$version/$name")
++    }
++    private fun release(vararg variants: JSONObject) = JSONObject()
++        .put("tag_name", "v$version").put("assets", JSONArray(variants.toList()))
++    private val arm64 = listOf("arm64-v8a", "armeabi-v7a")
++
++    @Test fun arm64PreferredRegardlessOfOrder() {
++        val result = CommunityReleases.select(release(asset(""), asset("-arm64")), arm64)!!
++        assertTrue(result.url.endsWith("-arm64.apk"))
++        assertEquals(digest, result.sha256)
++        assertEquals(version, result.version)
++    }
++
++    @Test fun noArm64On32BitAndNoUnsupportedAbi() {
++        val json = release(asset("-arm64"), asset(""))
++        assertTrue(CommunityReleases.select(json, listOf("armeabi-v7a"))!!.url.endsWith("$version.apk"))
++        assertNull(CommunityReleases.select(json, listOf("x86_64")))
++        assertNull(CommunityReleases.select(release(asset("-arm64")), listOf("armeabi-v7a")))
++        assertNotNull(CommunityReleases.select(release(asset("")), arm64))
++    }
++
++    @Test fun rejectsUnverifiedAssets() {
++        for ((key,value) in listOf("digest" to "", "digest" to "sha256:xx", "digest" to "md5:$digest",
++                "state" to "open", "browser_download_url" to "https://example.com/wrong.apk")) {
++            assertNull(CommunityReleases.select(release(asset("").put(key, value)), arm64))
++        }
++    }
++
++    @Test fun ignoresOtherChannelsAndUnpublishedReleases() {
++        for (key in listOf("draft","prerelease")) {
++            assertNull(CommunityReleases.select(release(asset("")).put(key,true), arm64))
++        }
++        assertNull(CommunityReleases.select(release(asset("")).put("tag_name","v1.35.3"),arm64))
++        assertFalse(CommunityReleases.accepts(ApkUpdateMetadata(version,"https://example.org/app.apk",digest)))
++    }
++
++    @Test fun boundedJournalExcludesRawInputAndSkippedAttempts() {
++        var history = JSONArray()
++        repeat(20) { history = RouteJournal.append(history, "private.profile.invalid", RouteJournal.Event.SKIP, 0, 100L + it) }
++        history = RouteJournal.append(history,"dns",RouteJournal.Event.UP,36864, 146L)
++        history = RouteJournal.append(history,"turn",RouteJournal.Event.TIMEOUT,0, 147L)
++        assertEquals(16, history.length())
++        assertFalse(history.toString().contains("private"))
++        val summary = RouteJournal.summary(history)
++        assertTrue(summary.contains("Успешно 1   •   Сбои 1"))
++        assertTrue(summary.indexOf("TURN") < summary.indexOf("DNS"))
++    }
++
++    @Test fun failureClassification() {
++        assertEquals(RouteJournal.Event.STALLED,RouteJournal.outcome("TSPU_FREEZE_DETECTED",true,false))
++        assertEquals(RouteJournal.Event.TIMEOUT,RouteJournal.outcome("",true,false))
++        assertEquals(RouteJournal.Event.DROPPED,RouteJournal.outcome("HEALTHY",false,true))
++        assertEquals(RouteJournal.Event.BAD,RouteJournal.outcome("BAD_RESPONSE",false,false))
++    }
++
++    @Test fun speedIgnoresResetsAndGaps() {
++        assertEquals(400L, DashboardMetrics.rate(1000, 200, 2000))
++        assertNull(DashboardMetrics.rate(10, -1, 550))
++        assertNull(DashboardMetrics.rate(100, 110, 1000))
++        assertNull(DashboardMetrics.rate(100, 10, 0))
++        assertNull(DashboardMetrics.rate(100, 10, 28000))
++        assertEquals("01:01:01", DashboardMetrics.clock(3661000))
++        assertEquals("до 2 с", DashboardMetrics.remaining(2001,1000))
++        assertEquals("", DashboardMetrics.remaining(2001,2001))
++    }
++
++    @Test fun onlyCompleteVerifiedDataShowsSuccess() {
++        val live = JSONObject().put("probe","READING").put("bytes",18432).put("dnsProfile","example.org")
++        assertEquals("Проверяем связь · 18 из 36 КБ", DashboardMetrics.probe(live))
++        assertFalse(DashboardMetrics.probe(live.put("probe","BAD_RESPONSE").put("bytes",36864)).contains("Проверено"))
++        assertTrue(DashboardMetrics.probe(live.put("probe","HEALTHY").put("first",420)).contains("420 мс"))
++    }
++
++    @Test fun settingsRoundTripStrictlyTypedAndExcludesArbitraryFields() {
++        val defaults = HomeOptions(false,false,true,true,true,true,true,false,true)
++        val incoming = defaults.json().put("token", "not-a-setting")
++        val restored = HomeOptions.parse(incoming)
++        assertEquals(defaults, restored)
++        assertFalse(restored.json().has("token"))
++        assertThrows(Exception::class.java) { HomeOptions.parse(incoming.put("format","nonsense")) }
++        assertThrows(Exception::class.java) { HomeOptions.parse(defaults.json().put("sharing","true")) }
++    }
++}
+diff --git a/app/src/test/java/com/example/nova/ReaderHttpTest.kt b/app/src/test/java/com/example/nova/ReaderHttpTest.kt
+deleted file mode 100644
+index 3feb1bc..0000000
+--- a/app/src/test/java/com/example/nova/ReaderHttpTest.kt
++++ /dev/null
+@@ -1,108 +0,0 @@
+-package com.example.nova
+-
+-import okhttp3.HttpUrl.Companion.toHttpUrl
+-import okhttp3.mockwebserver.MockResponse
+-import okhttp3.mockwebserver.MockWebServer
+-import okhttp3.tls.HandshakeCertificates
+-import okhttp3.tls.HeldCertificate
+-import org.junit.After
+-import org.junit.Assert.*
+-import org.junit.Before
+-import org.junit.Test
+-import java.io.DataInputStream
+-import java.io.IOException
+-import java.net.InetAddress
+-import java.net.ServerSocket
+-import java.net.Socket
+-import java.util.concurrent.CompletableFuture
+-import java.util.concurrent.TimeUnit
+-import kotlin.concurrent.thread
+-
+-class ReaderHttpTest {
+-    private val server = MockWebServer()
+-    private val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost")
+-        .addSubjectAlternativeName("article.invalid").build()
+-    private val trust = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
+-    private fun client(port: Int?) = ReaderHttp.client(port).newBuilder()
+-        .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).callTimeout(5, TimeUnit.SECONDS).build()
+-    @Before fun start() {
+-        server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory(), false)
+-        server.start()
+-    }
+-    @After fun close() = server.shutdown()
+-    @Test fun feedProvidesPublishedCopyWithoutFetchingOriginal() {
+-        server.enqueue(MockResponse().setHeader("Content-Type", "application/rss+xml").setBody(
+-            """<rss><channel><title>Mirror</title><item><title>One</title><link>https://unreachable.invalid/</link>
+-            <description>Short</description><content:encoded><![CDATA[<p>Full report</p>]]></content:encoded></item>
+-            <item><description>Snippet</description></item></channel></rss>"""))
+-        val page = ReaderHttp.fetch(client(null), server.url("/")) {}
+-        assertEquals("Full report", page.links.first().copy)
+-        assertFalse(page.links.first().summary)
+-        assertEquals("Snippet", page.links.last().copy)
+-        assertTrue(page.links.last().summary)
+-        assertEquals(1, server.requestCount)
+-    }
+-    @Test fun doesNotLoadScriptsImagesOrDiscoveredFeeds() {
+-        server.enqueue(MockResponse().setBody("""<head><link rel="alternate" type="application/atom+xml" href="/feed"></head>
+-            <article><script>bad()</script><img src="/pixel"><p>Breaking</p></article>"""))
+-        val page = ReaderHttp.fetch(client(null), server.url("/")) {}
+-        assertEquals("Breaking", page.text)
+-        assertEquals(server.url("/feed"), page.links.single().url)
+-        assertEquals(1, server.requestCount)
+-    }
+-    @Test fun rejectsCredentialsAndCleartextRedirects() {
+-        assertNull(ReaderHttp.https("https://login:pw@site.example/"))
+-        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location","http://localhost/start"))
+-        assertThrows(IOException::class.java) { ReaderHttp.fetch(client(null),server.url("/")) {} }
+-        assertEquals(1, server.requestCount)
+-    }
+-    @Test fun closedProxyNeverFallsBackToDirect() {
+-        server.enqueue(MockResponse().setBody("direct would work"))
+-        val port = ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use { it.localPort }
+-        assertThrows(IOException::class.java) { ReaderHttp.fetch(client(port),server.url("/")) {} }
+-        assertEquals(0, server.requestCount)
+-    }
+-    @Test fun atomWithRelativeOriginal() {
+-        val xml = """<feed><entry><title>News</title><link href="/post"/><summary>Local copy</summary></entry></feed>"""
+-        val page = ReaderHttp.parse("https://example.org/rss".toHttpUrl(),"application/atom+xml",null,xml.toByteArray())
+-        assertEquals("https://example.org/post",page.links.single().url.toString())
+-        assertEquals("Local copy",page.links.single().copy)
+-    }
+-    @Test fun sendsHostnameThroughSocksAndVerifiesTls() {
+-        server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("via proxy"))
+-        val observed = CompletableFuture<String>()
+-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+-            listener.soTimeout = 5000
+-            thread(isDaemon = true) {
+-                try {
+-                    listener.accept().use { peer ->
+-                        peer.soTimeout = 5000
+-                        val input = DataInputStream(peer.getInputStream())
+-                        val output = peer.getOutputStream()
+-                        check(input.readUnsignedByte() == 5)
+-                        input.readFully(ByteArray(input.readUnsignedByte()))
+-                        output.write(byteArrayOf(5, 0))
+-                        check(ByteArray(4).also(input::readFully).contentEquals(byteArrayOf(5,1,0,3)))
+-                        val host = ByteArray(input.readUnsignedByte()).also(input::readFully).decodeToString()
+-                        check(input.readUnsignedShort() == server.port)
+-                        observed.complete(host)
+-                        Socket("127.0.0.1", server.port).use { upstream ->
+-                            upstream.soTimeout = 5000
+-                            output.write(byteArrayOf(5,0,0,1,127,0,0,1,0,0))
+-                            thread(isDaemon = true) {
+-                                runCatching { input.copyTo(upstream.getOutputStream()); upstream.shutdownOutput() }
+-                            }
+-                            upstream.getInputStream().copyTo(output)
+-                        }
+-                    }
+-                } catch (e: Exception) { observed.completeExceptionally(e) }
+-            }
+-            val http = client(listener.localPort)
+-            try {
+-                val url = server.url("/article").newBuilder().host("article.invalid").build()
+-                assertEquals("via proxy", ReaderHttp.fetch(http, url) {}.text)
+-                assertEquals("article.invalid", observed.get(5, TimeUnit.SECONDS))
+-            } finally { http.connectionPool.evictAll() }
+-        }
+-    }
+-}
+diff --git a/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt b/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt
+index d01e43b..e224ea2 100644
+--- a/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt
++++ b/app/src/test/java/com/example/nova/TunnelHealthProberTest.kt
+@@ -34,6 +34,22 @@ class TunnelHealthProberTest {
+     private fun probe(timeout: Long = 5000) = TunnelHealthProber(listOf(server.url("/test").toString()), digest, timeout)
+     private fun response() = MockResponse().setBody(Buffer().write(payload))
+ 
++    @Test fun progressBelongsToCurrentFlightAndOnlyFinalDigestIsSuccess() {
++        val counts = java.util.concurrent.CopyOnWriteArrayList<Int>()
++        val probe = TunnelHealthProber(listOf(server.url("/progress").toString()),digest,5000) { counts.add(it) }
++        server.enqueue(response().throttleBody(12288, 550, TimeUnit.MILLISECONDS))
++        val flight = probe.request("route",client)
++        assertSame(flight,probe.request("route",client))
++        assertEquals(TunnelHealthProber.Status.HEALTHY, flight.await().status)
++        assertEquals(0, counts.first())
++        assertTrue(counts.size > 1)
++        assertTrue(counts.zipWithNext().all { (a,b) -> b > a && b < payload.size })
++        probe.invalidate()
++        server.enqueue(response().setResponseCode(503))
++        assertEquals(TunnelHealthProber.Status.BAD_RESPONSE,probe.request("next",client).await().status)
++        assertEquals(0,counts.last())
++    }
++
+     @Test fun completeRangeAndSharedMeasurement() {
+         server.enqueue(response().setResponseCode(206).setHeader("Content-Range", "bytes 0-36863/98304"))
+         val probe = probe()
+diff --git a/docs/community-build.md b/docs/community-build.md
+index 6aa4de7..868c508 100644
+--- a/docs/community-build.md
++++ b/docs/community-build.md
+@@ -1,26 +1,30 @@
+-# Nova Android Community 1.35.2
++# Nova Android 1.35.2 Community 4
+ 
+-Версия community.3 предназначена для Android 7.0 и выше на ARM64 и ARMv7. Идентификатор приложения `com.brent.nova.community`. Установленную официальную Nova можно оставить на устройстве.
++Для Android 7.0 и новее. Пакет `com.brent.nova.community` можно оставить рядом с официальной Nova. На ARM64 рекомендуется APK с окончанием `-arm64.apk`. Для ARMv7 нужен универсальный APK.
+ 
+-## Режим без системного VPN
++## Главный экран
+ 
+-На главном экране выберите «Читать без VPN • локальный прокси». На чистой установке Community системный VPN включается вручную.
++В режиме «Авто» нажмите «Подключить VPN». Nova проверит доступность российских и внешних узлов и выберет маршрут. «Бесплатный» выбирает обычную цепочку. Кнопка «Только БС» сразу запускает VPN при отключённом туннеле. При работающем туннеле смена режима применяет новый выбор. Нажмите «Отменить», чтобы прекратить подключение, или «Повторить» после ошибки.
+ 
+-* Для чтения выберите «Напрямую» и введите HTTPS-адрес доступной страницы, зеркала или RSS/Atom-ленты. Статья или анонс, включённые в ленту, открываются из памяти. Кнопка оригинала делает отдельный запрос.
+-* Для выхода через встроенный DNS-профиль нажмите «Запустить DNS-прокси». Когда появится порт, выберите «Через DNS-прокси Nova» в читалке либо введите адрес 127.0.0.1 и показанный порт в настройках SOCKS5 нужного приложения. Для Telegram можно нажать «Настроить Telegram» и подтвердить параметры в клиенте. Если клиент поддерживает разрешение имён через прокси, включите его. Прокси доступен приложениям на самом телефоне и работает после сворачивания Nova, пока пользователь его не остановит.
+-* Проверьте загрузку нужного сайта через этот маршрут. Появление локального порта означает готовность слушателя. Итоговая доступность зависит от сети и сервера встроенного профиля. При смене сети запустите прокси заново. Для остановки есть кнопки в Nova и в уведомлении.
++После подключения на главной видны длительность сеанса и доступные счётчики Nova. Они включают служебные запросы самого приложения. График отражает входящую скорость по счётчику Android. Если устройство не поддерживает измерения, остаётся таймер. Расход других приложений можно посмотреть в системных настройках Android.
++
++В меню «Настройки» можно закрепить виджет, включить чёрный фон AMOLED и редкое обновление экрана, скрыть график и часть плиток. В файл настроек входят параметры главного экрана, автореконнекта, проверки обновлений и уведомлений. Серверные профили, токены и ключи не экспортируются. Восстановление требует подтверждения.
++
++Читалка и её отдельная фоновая служба удалены. Раздача на ПК и внутренние компоненты VPN сохранены.
+ 
+ ## Белые списки
+ 
+-Плитка «Белые списки» выбирает соответствующий режим и запускает VPN. Каскад пробует настроенные профили RU CDN и TURN, затем доступные DNS-профили. Свои DNS-профили проверяются в порядке списка, встроенный профиль Nova используется последним. Плитка «Профили DNS» открывает существующий экран импорта профилей и резолверов.
++Доступные профили проверяются в порядке RU CDN, TURN, свои DNS-профили, встроенный DNS-профиль. Если профиль отсутствует, в журнале появляется пропуск. Номер реальной попытки при этом не растёт. Собственные профили добавляются через «Профили DNS» или «CDN и TURN». Для CDN нужны параметры вашего VLESS-сервера и домен, для TURN — HTTPS-адрес и токен совместимого сервера сигнализации. Ссылка на звонок не содержит этих данных.
++
++На этапе проверки индикатор показывает полученный объём из 36 КБ. Проверяется контрольная сумма. Для DNS одна такая проверка может занять до 22 секунд. Если контрольный сервер недоступен, Nova проверит второе зеркало. Лимит всей попытки с запуском DNS-движка составляет 142 секунды. Тайм-аут сам по себе не объясняет причину обрыва. Доступность сервера зависит от сети оператора.
+ 
+-VPN считается подключённым, когда через выбранный маршрут переданы 36 КБ с ожидаемой контрольной суммой. DNS-маршруту даётся до 22 секунд на передачу. Если первый контрольный сервер недоступен, Nova проверяет второе зеркало. Диагностика показывает состояние сети и причины переключения. Работоспособность встроенного сервера в конкретной мобильной сети зависит от оператора.
++В «Диагностике» есть время последнего замера, доступность контрольных узлов, количество настроенных профилей и 16 последних событий. Кнопка «Поделиться» открывает системное меню отправки. В отчёте нет IP, личных названий профилей, оператора SIM и ключей.
+ 
+-## Подключение
++При обрыве TURN пересылка приостанавливается до восстановления медиасессии. В режиме БС доступна раздача через HTTP/SOCKS5 и PAC. Отдельный вход WireGuard приостанавливает пересылку.
+ 
+-На главном экране выберите режим и нажмите «Подключить VPN». В режиме «Авто» приложение проверяет доступность российских и внешних узлов. Пункт «Настроить CDN или TURN» принимает параметры вашего CDN и VLESS-сервера либо HTTPS-адрес и токен совместимого сервера сигнализации из `nova-turn/`. Обычная ссылка на звонок не содержит этих параметров. DNS-профили добавляются в прежнем экране настроек. Сервера для этих профилей в поставку не входят.
++## Обновления
+ 
+-При обрыве TURN клиент удерживает локальную точку SOCKS и закрывает пересылку до восстановления медиасессии. Экран диагностики показывает фактически полученные байты и задержку до первого байта. Тайм-аут сам по себе не определяет, кто ограничил передачу. В режиме БС раздача на ПК доступна через HTTP/SOCKS5 и PAC. Отдельный вход WireGuard для раздачи приостанавливает пересылку в этом режиме.
++GitHub-сборка Community запрашивает последний опубликованный стабильный выпуск Dizzelimon/Nova-Android, выбирает совместимый APK с контрольной суммой и показывает описание выпуска. Загрузка начинается по нажатию. Перед установкой проверяются пакет, версия, сертификат и SHA-256. В режиме DNS проверки обновлений приостановлены. Автопроверку можно отключить в полных настройках. В F-Droid встроенная проверка выключена.
+ 
+ ## Сборка
+ 
+@@ -34,4 +38,4 @@ bash nova-turn/build-android.sh
+ bash gradlew :app:testGithubDebugUnitTest :app:assembleGithubCommunity
+ ```
+ 
+-Без локального `keystore.properties` вариант community собирает неподписанный APK. Подпишите его своим ключом через Android Build Tools или укажите ключ через существующую конфигурацию подписания проекта. Ключ выпуска хранится отдельно от исходников. Отладка и обновление через официальный канал в варианте community отключены.
++Без локального `keystore.properties` вариант community собирает неподписанный APK. Подпишите его своим ключом через Android Build Tools или укажите ключ через существующую конфигурацию подписания проекта. Ключ выпуска хранится отдельно от исходников. Отладка в варианте community выключена.
