@@ -32,6 +32,18 @@ internal object RouteStore {
             write(c, "live", data.toString().toByteArray())
         }
     }
+    fun history(c: Context) = runCatching { org.json.JSONArray(file(c, "history").readText()) }
+        .getOrElse { org.json.JSONArray() }
+
+    @Synchronized fun record(c: Context, event: RouteJournal.Event) {
+        runCatching {
+            val live = snapshot(c)
+            val bytes = if (event == RouteJournal.Event.SKIP) 0 else live.optInt("bytes")
+            val next = RouteJournal.append(history(c), live.optString("step"), event, bytes, System.currentTimeMillis())
+            write(c, "history", next.toString().toByteArray())
+        }
+    }
+
     @Synchronized fun clear(c: Context) { file(c, "live").delete() }
 
     private fun key(): SecretKey {

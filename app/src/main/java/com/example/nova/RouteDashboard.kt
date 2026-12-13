@@ -7,6 +7,11 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.SystemClock
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
@@ -41,16 +46,41 @@ internal class RouteDashboard(
     private val route = label(26, true)
     private val probe = label(14)
     private val reason = label(14)
-    private val whiteTile = button("Белые списки")
-    private val action = button("")
-    private val mode = button("")
-    private val inspect = button("Диагностика сети")
-    private val details = label(15)
-    private var expanded = false
-    private var styleKey = ""
-    private val task = object : Runnable {
-        override fun run() { if (root.isShown) render(); handler.postDelayed(this, 1200) }
+    private val metrics = label(15, true)
+    private val chart = SpeedChart(activity)
+    private val bars = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+        max = TunnelHealthProber.SIZE
     }
+    private val action = button("")
+    private val modeButtons = listOf(button("Авто"), button("Только БС"), button("Бесплатный"))
+    private val network = label(13, true)
+    private val options = DashboardTools(activity, data) { refreshOptions() }
+    private var prefs = options.current()
+    private val grid = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private val inspect = tile("Диагностика", "Сеть и журнал", R.drawable.ic_nova_log) { inspectNetwork() }
+    private val sharingTile = tile("Раздача на ПК", "Прокси и PAC", R.drawable.ic_nova_share) {
+        activity.startActivity(Intent(activity, LocalProxyActivity::class.java))
+    }
+    private val updates = button("Обновления")
+    private val details = label(15).apply { setTextIsSelectable(true); setLineSpacing(dp(3).toFloat(), 1f) }
+    private var inspector: AlertDialog? = null
+    private val card = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private var inventory = ""
+    private var styleKey = ""
+    private var nextUpdateCheck = 0L
+    private var isResumed = false
+    private val task = object : Runnable {
+        override fun run() {
+            if (!isResumed) return
+            if (root.isShown) render()
+            handler.postDelayed(this, when {
+                !root.isShown || prefs.economy -> 3000L
+                data.getServiceState() == NovaVpnService.STATE_CONNECTING -> 650L
+                else -> 1200L
+            })
+        }
+    }
+
     private fun dp(px: Int) = (px * activity.resources.displayMetrics.density + .5f).toInt()
     private fun shape(color: Int, outline: Int = border) = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(16).toFloat(); setStroke(dp(1), outline)
@@ -73,11 +103,19 @@ internal class RouteDashboard(
     private fun row(parent: LinearLayout, child: View, margin: Int = 10) {
         parent.addView(child, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(margin) })
     }
-    private fun tile(title: String, description: String, click: () -> Unit) =
-        button("$title\n$description").apply {
-            minHeight = dp(76)
+    private fun tile(title: String, description: String, icon: Int, click: () -> Unit) =
+        button("").apply {
+            minHeight = dp(88)
+            textSize = 15f
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setPadding(dp(14), dp(14), dp(10), dp(14))
+            setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+            compoundDrawablePadding = dp(10)
+            compoundDrawableTintList = ColorStateList.valueOf(Color.rgb(119,211,195))
+            text = SpannableString("$title\n$description").also {
+                it.setSpan(RelativeSizeSpan(.83f), title.length+1, it.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                it.setSpan(ForegroundColorSpan(muted), title.length+1, it.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
             setOnClickListener { click() }
         }
 
@@ -93,7 +131,26 @@ internal class RouteDashboard(
             group.addView(first, LinearLayout.LayoutParams(0, -1, 1f).apply { marginEnd = dp(8) })
             group.addView(second, LinearLayout.LayoutParams(0, -1, 1f))
         }
-        row(page, group, 8)
+        row(grid, group, 8)
+    }
+
+    private fun refreshOptions() {
+        prefs = options.current()
+        root.setBackgroundColor(if (prefs.black) Color.BLACK else ink)
+        grid.removeAllViews()
+        val tiles = mutableListOf<View>(inspect)
+        if (prefs.sharing) tiles.add(sharingTile)
+        if (prefs.profiles) {
+            tiles.add(tile("Профили DNS", "Импорт и порядок", R.drawable.ic_nova_dns) {
+                activity.startActivity(Intent(activity, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_DNS_PROFILES, true))
+            })
+            tiles.add(tile("CDN и TURN", "Свои профили", R.drawable.ic_nova_key) { wizard() })
+        }
+        tiles.add(tile("Транспорты", "Все режимы", R.drawable.ic_nova_route) { advanced() })
+        tiles.add(tile("Настройки", "Вид и параметры", R.drawable.ic_nova_tune) { options.show() })
+        tiles.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        tiles.chunked(2).forEach { if (it.size == 2) tilePair(it.first(), it.last()) else row(grid, it.first(), 8) }
+        if (isResumed) render()
     }
 
     init {
@@ -109,47 +166,81 @@ internal class RouteDashboard(
             view.setPadding(bars.left,bars.top,bars.right,bars.bottom); insets
         }
         page.setPadding(dp(20),dp(22),dp(20),dp(32))
-        row(page,label(34,true).apply { text = "Nova" },0)
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL; background = shape(surface)
-            setPadding(dp(20),dp(18),dp(20),dp(18))
-        }
-        row(page,card,18); row(card,status,0); row(card,route,6); row(card,probe,8); row(card,reason,8)
-        row(page,action,14); action.minHeight = dp(64)
+        val header = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(label(32,true).apply { text = "Nova" }, LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(network.apply { setTextColor(muted); gravity = Gravity.END })
+        row(page, header, 0)
+        card.setPadding(dp(18),dp(18),dp(18),dp(18))
+        row(page,card,16)
+        row(card,status,0); row(card,route,5); row(card,probe,7)
+        card.addView(bars, LinearLayout.LayoutParams(-1,dp(10)).apply { topMargin = dp(7) })
+        row(card,reason,6)
+        row(card,metrics,10)
+        chart.contentDescription = "График входящей скорости Nova"
+        card.addView(chart, LinearLayout.LayoutParams(-1,dp(40)).apply { topMargin = dp(8) })
+        row(page,action,14)
+        action.minHeight = dp(68)
+        action.textSize = 18f
+        action.setTypeface(Typeface.DEFAULT_BOLD)
+        action.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_nova_power,0,0,0)
+        action.compoundDrawableTintList = ColorStateList.valueOf(ink)
+        action.setPadding(dp(24),dp(10),dp(42),dp(10))
         action.setOnClickListener {
             it.animate().scaleX(.98f).scaleY(.98f).setDuration(80).withEndAction {
                 it.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
             }.start()
             connect()
         }
-        whiteTile.minHeight = dp(68)
-        whiteTile.setOnClickListener {
-            val wasRunning = sessionIsRunning()
-            val changed = chooseMode(RouteStore.Choice.WHITELIST)
-            if (!wasRunning) connect()
-            else if (changed) SessionReapply.applyToLiveSession(activity, data)
-            else connect()
-            render()
+        val modes = LinearLayout(activity)
+        val narrow = activity.resources.configuration.screenWidthDp < 360 || activity.resources.configuration.fontScale > 1.15f
+        if (narrow) modes.orientation = LinearLayout.VERTICAL
+        modeButtons.forEachIndexed { index, item ->
+            item.textSize = 14f
+            item.setPadding(dp(4),dp(6),dp(4),dp(6))
+            item.minHeight = dp(48)
+            item.setOnClickListener {
+                val choice = RouteStore.Choice.values()[index]
+                val running = sessionIsRunning()
+                val changed = chooseMode(choice)
+                if (changed && running) SessionReapply.applyToLiveSession(activity, data)
+                else if (!running && choice == RouteStore.Choice.WHITELIST) connect()
+                render()
+            }
+            if (narrow) row(modes,item,4) else modes.addView(item,
+                LinearLayout.LayoutParams(0,-2,if (index == 2) 1.22f else 1f).apply { if (index > 0) marginStart = dp(5) })
         }
-        row(page, whiteTile)
-        row(page,mode); mode.setOnClickListener { selectMode() }
-        row(page, label(17, true).apply { text = "Маршруты и инструменты" }, 20)
-        tilePair(tile("Профили DNS", "Импорт и порядок") {
-            activity.startActivity(Intent(activity, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_DNS_PROFILES, true))
-        }, tile("CDN и TURN", "Свои профили") { wizard() })
-        tilePair(tile("Без VPN", "Читалка и SOCKS5") {
-            activity.startActivity(Intent(activity, ReaderActivity::class.java))
-        }, tile("Раздача на ПК", "Прокси и PAC") {
-            activity.startActivity(Intent(activity, LocalProxyActivity::class.java))
-        })
-        tilePair(inspect.apply { setOnClickListener { expanded = !expanded; render() } },
-            tile("Все транспорты", "Расширенные настройки") { advanced() })
-        row(page,details); details.setTextIsSelectable(true)
+        row(page,modes,10)
+        row(page, label(18,true).apply { text = "Инструменты" }, 22)
+        row(page,grid,2)
+        if (BuildConfig.BUILD_TYPE == "community" && AppUpdateManager.isUpdaterEnabled) {
+            row(page,updates,12)
+            updates.setOnClickListener { options.updates() }
+        }
+        row(page,label(12).apply { text = "Nova  ·  ${BuildConfig.VERSION_NAME}"; gravity = Gravity.CENTER },16)
+        refreshOptions()
         render()
     }
-    fun resume() { pause(); handler.post(task) }
-    fun pause() { handler.removeCallbacks(task) }
-    private val choices get() = arrayOf("Авто (умный)", "Только БС", "Бесплатный каскад")
+    fun resume() {
+        pause()
+        isResumed = true
+        nextUpdateCheck = 0
+        refreshInventory()
+        handler.post(task)
+    }
+    fun pause() { isResumed = false; handler.removeCallbacks(task) }
+    private fun refreshInventory() {
+        kotlin.concurrent.thread(name = "NovaProfileCount") {
+            val result = runCatching {
+                val cdn = data.enabledVlessProfileLinks().mapNotNull(VlessConfig::parse).count { RuCdnProfile.isMarked(it) }
+                val turn = if (TurnProcess.binary(activity).canExecute() && RouteStore.turn(activity) != null) 1 else 0
+                val dns = DnsProfileStore.read(activity).whitelistCandidates()
+                val own = dns.count { !it.builtIn }
+                val fallback = if (dns.any { it.builtIn }) " + встроенный" else ""
+                "CDN $cdn    ·    TURN $turn    ·    DNS $own$fallback"
+            }.getOrDefault("Не удалось прочитать список профилей")
+            handler.post { inventory = result }
+        }
+    }
     private fun sessionIsRunning() = SessionReapply.isSessionLikelyActive(activity, data) ||
         data.getServiceState() == NovaVpnService.STATE_CONNECTING
 
@@ -164,74 +255,148 @@ internal class RouteDashboard(
         return true
     }
 
-    private fun selectMode() {
-        val selected = if (data.getExitRegionPreference() == "auto") RouteStore.choice(activity).ordinal else -1
-        AlertDialog.Builder(activity).setTitle("Режим подключения").setSingleChoiceItems(choices,selected) { dlg, i ->
-            if (chooseMode(RouteStore.Choice.values()[i]) && sessionIsRunning()) {
-                SessionReapply.applyToLiveSession(activity, data)
-            }
-            dlg.dismiss()
-            render()
-        }.setNegativeButton("Закрыть",null).show()
-    }
-
     private fun render() {
         val live = RouteStore.snapshot(activity)
         val state = data.getServiceState()
         val active = state == NovaVpnService.STATE_CONNECTED
         val pending = state == NovaVpnService.STATE_CONNECTING
-        val whiteSelected = data.getExitRegionPreference() == "auto" && RouteStore.choice(activity) == RouteStore.Choice.WHITELIST
-        val restricted = (live.optBoolean("restricted") || pending && whiteSelected) && (active || pending)
+        val selected = if (data.getExitRegionPreference() == "auto") RouteStore.choice(activity) else null
+        val white = selected == RouteStore.Choice.WHITELIST
+        val restricted = (active || pending) && (live.optBoolean("restricted") || pending && white)
         val failed = !active && !pending && live.optBoolean("failed")
-        val frozen = live.optString("probe") == "TSPU_FREEZE_DETECTED" ||
-            (!active && System.currentTimeMillis() - live.optLong("lastFreeze") in 0..30_000L)
-        val accent = when { frozen -> red; restricted -> amber; active -> green; else -> muted }
-        status.text = when { failed -> "Подключение не удалось"; frozen -> "Передача остановилась"; active && restricted -> "Белый список • подключено"
-            active -> "VPN подключён"; pending && restricted -> "Белый список • подключение"; pending -> "Подключение"; else -> "VPN выключен" }
-        status.setTextColor(if (failed) red else accent)
-        val step = when (live.optString("step")) { "ru-cdn" -> "RU CDN (XHTTP)"; "turn" -> "WebRTC / TURN"; "dns" -> "DNS-туннель"; else -> "" }
-        route.text = when { active -> data.getServiceTransport().ifBlank { data.getServiceBackend() }
-            pending && step.isNotBlank() && restricted -> step
-            pending -> "Выбор транспорта"
-            else -> "Нет активного маршрута" }
-        probe.text = if ((active || pending) && live.has("probe")) buildString {
-            append("Проба • ").append(live.optInt("bytes")).append(" Б")
-            if (live.has("first")) append("  /  первый байт ").append(live.optLong("first")).append(" мс")
-            if (live.optString("probe") != "HEALTHY") append("  /  не пройдена")
-        } else if (pending) "Проверяем передачу данных…" else ""
-        probe.visibility = if (probe.text.isEmpty()) View.GONE else View.VISIBLE
+        val frozen = (pending || active) && live.optString("probe") == "TSPU_FREEZE_DETECTED"
+        val accent = when { frozen || failed -> red; restricted || white -> amber; else -> green }
+        status.text = when {
+            failed -> "Подключение не удалось"
+            frozen -> "Передача остановилась"
+            active && restricted -> "Белые списки  ·  Подключено"
+            active -> "VPN подключён"
+            pending && restricted -> "Белые списки  ·  Подключение"
+            pending -> "Подключение"
+            else -> "VPN выключен"
+        }
+        status.setTextColor(if (active || pending || failed) accent else muted)
+        val step = live.optString("step")
+        network.text = if (active || pending) live.optString("network", "Определяем сеть") else "Community"
+        route.text = when {
+            active -> data.getServiceTransport().ifBlank { data.getServiceBackend() }
+            pending && step.isNotBlank() -> if (step == "dns") "DNS-туннель" else RouteJournal.name(step)
+            pending -> "Проверяем сеть"
+            failed -> "Связи нет"
+            white -> "Белые списки"
+            selected == RouteStore.Choice.AUTO -> "Автовыбор"
+            selected == RouteStore.Choice.FREE -> "Бесплатный каскад"
+            else -> "Ручной выбор"
+        }
+        val checking = live.optString("probe") == "READING"
+        probe.text = when {
+            pending && !checking && !live.has("probe") -> when (live.optString("survey")) {
+                "OFFLINE" -> "Ждём подключения к сети"
+                "CAPTIVE_PORTAL" -> "Войди в сеть Wi-Fi через браузер"
+                else -> live.optString("reason").ifBlank { "Выбираем маршрут…" }
+            }
+            active || pending -> DashboardMetrics.probe(live)
+            failed -> live.optString("lastIssue").ifBlank { "Проверь сеть и доступные профили" }
+            white -> inventory
+            selected == RouteStore.Choice.AUTO -> "Nova проверит сеть и выберет маршрут"
+            selected == RouteStore.Choice.FREE -> "WARP, MASQUE, Opera и Tor"
+            else -> "Маршрут выбран в разделе «Транспорты»"
+        }
+        probe.visibility = if (probe.text.isBlank()) View.GONE else View.VISIBLE
+        bars.visibility = if (pending) View.VISIBLE else View.GONE
+        bars.isIndeterminate = !checking
+        if (checking) bars.progress = live.optInt("bytes")
         reason.text = when {
-            failed && live.optBoolean("restricted") ->
-                "Маршруты исчерпаны. Проверьте другой DNS-профиль или добавьте свой CDN / TURN."
-            failed -> live.optString("reason")
-            restricted -> listOfNotNull(
-                live.optInt("attempt").takeIf { it > 0 && pending }?.let { "Попытка $it из ${live.optInt("total")}" },
-                live.optString("dnsProfile").ifBlank { null },
-                live.optString("reason").ifBlank { null }
-            ).joinToString(" • ")
+            failed && live.optBoolean("restricted") -> "Доступные маршруты закончились. Подробности в диагностике."
+            pending -> listOf(
+                live.optInt("attempt").takeIf { it > 0 }?.let { "Попытка $it" }.orEmpty(),
+                live.optString("dnsProfile"),
+                DashboardMetrics.remaining(live.optLong("deadline"), SystemClock.elapsedRealtime())
+            ).filter { it.isNotBlank() }.joinToString("  ·  ")
+            active && restricted -> live.optString("dnsProfile")
             else -> ""
         }
-        reason.visibility = if (reason.text.isEmpty()) View.GONE else View.VISIBLE
-        whiteTile.text = when {
-            whiteSelected && pending -> "Белые списки\nОстановить подключение"
-            whiteSelected && active -> "Белые списки\nОтключить VPN"
-            active || pending -> "Белые списки\nПереключить маршрут"
-            else -> "Белые списки\nПодключиться"
+        reason.visibility = if (reason.text.isBlank()) View.GONE else View.VISIBLE
+        if (active) {
+            metrics.text = chart.sample(live, accent)
+            if (!prefs.chart) chart.visibility = View.GONE
+        } else {
+            chart.reset()
+            metrics.text = ""
         }
-        whiteTile.isEnabled = available()
-        action.text = when { active -> "Отключить VPN"; pending -> "Остановить подключение"; else -> "Подключить VPN" }
+        metrics.visibility = if (metrics.text.isBlank()) View.GONE else View.VISIBLE
+        action.text = when {
+            active -> "Отключить VPN"
+            pending -> "Отменить"
+            failed -> "Повторить"
+            else -> "Подключить VPN"
+        }
         action.isEnabled = available()
-        val key = "$active/$restricted/$frozen/$whiteSelected"
+        action.alpha = if (action.isEnabled) 1f else .6f
+        val key = "$state/$accent/$selected"
         if (key != styleKey) {
             styleKey = key
-            action.background = background(when { frozen -> red; restricted -> amber; else -> green })
+            card.background = shape(surface, if (pending || active || failed) accent else border)
+            action.background = background(accent)
             action.setTextColor(ink)
-            whiteTile.background = background(if (whiteSelected || restricted) amber else Color.rgb(70, 53, 26))
-            whiteTile.setTextColor(if (whiteSelected || restricted) ink else Color.WHITE)
+            bars.progressTintList = ColorStateList.valueOf(accent)
+            bars.indeterminateTintList = ColorStateList.valueOf(accent)
+            modeButtons.forEachIndexed { index, button ->
+                val enabled = selected?.ordinal == index
+                val color = if (index == 1) amber else green
+                button.isSelected = enabled
+                button.setTextColor(if (enabled) color else muted)
+                button.background = background(if (!enabled) surface else if (index == 1) 0xff392912.toInt() else 0xff10372f.toInt())
+            }
         }
-        mode.text = if (data.getExitRegionPreference() == "auto") "Режим • " + choices[RouteStore.choice(activity).ordinal] else "Режим • ручной выбор"
-        details.visibility = if (expanded) View.VISIBLE else View.GONE
-        if (expanded) details.text = inspection(live)
+        modeButtons.forEach { it.isEnabled = action.isEnabled }
+        if (inspector?.isShowing == true) details.text = diagnosticText(live)
+        if (updates.parent != null && nextUpdateCheck <= SystemClock.elapsedRealtime()) {
+            val version = data.getLastUpdateVersion()
+            val ready = data.getDownloadedApkVersion()
+            val newer = AppUpdateManager.getAvailableUpdateVersion(activity)
+            updates.text = when {
+                ready.isNotEmpty() && ready == version && ready != BuildConfig.VERSION_NAME -> "Обновление · $ready"
+                newer.isNotBlank() -> "Доступна версия $newer"
+                else -> "Проверить обновления"
+            }
+            nextUpdateCheck = SystemClock.elapsedRealtime() + 10_000
+        }
+    }
+
+    private fun inspectNetwork() {
+        refreshInventory()
+        val scroll = ScrollView(activity)
+        (details.parent as? ViewGroup)?.removeView(details)
+        details.setPadding(dp(22),dp(8),dp(22),dp(12))
+        scroll.addView(details)
+        details.text = diagnosticText(RouteStore.snapshot(activity))
+        inspector = AlertDialog.Builder(activity).setTitle("Диагностика сети")
+            .setView(scroll).setPositiveButton("Готово", null)
+            .setNeutralButton("Поделиться") { _, _ ->
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, diagnosticText(RouteStore.snapshot(activity), true))
+                runCatching { activity.startActivity(Intent.createChooser(send, "Отчёт без личных данных")) }
+                    .onFailure { Toast.makeText(activity,"Нет приложения для отправки",Toast.LENGTH_SHORT).show() }
+            }.setOnDismissListener { inspector = null }.show()
+    }
+
+    private fun diagnosticText(live: JSONObject, exporting: Boolean = false) = buildString {
+        append("Nova ${BuildConfig.VERSION_NAME}\n")
+        if (!exporting) {
+            val carrier = runCatching {
+                activity.getSystemService(android.telephony.TelephonyManager::class.java)?.networkOperatorName
+            }.getOrNull()
+            if (!carrier.isNullOrBlank()) append("Оператор SIM · $carrier\n")
+        }
+        if (live.has("surveyAt")) {
+            val time = java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.ROOT)
+            append("Замер · ").append(time.format(java.util.Date(live.optLong("surveyAt")))).append("\n")
+        }
+        append(inspection(live))
+        DashboardMetrics.probe(live).takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
+        append("\n\nПрофили БС\n").append(inventory)
+        append("\n\nПоследние события\n").append(RouteJournal.summary(RouteStore.history(activity)))
     }
     private fun inspection(live: JSONObject) = buildString {
         append(live.optString("network", "Тип сети пока неизвестен")).append(" • ")
@@ -250,7 +415,7 @@ internal class RouteDashboard(
                 "DNS_ERROR" -> "ошибка DNS"; "TLS_ERROR" -> "ошибка TLS"; "UNAVAILABLE" -> "недоступен"; else -> "нет замера"
             }) }
         }
-        live.optString("reason").takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
+
     }
     private fun wizard() {
         AlertDialog.Builder(activity).setTitle("Настройка маршрута").setItems(
@@ -291,7 +456,7 @@ internal class RouteDashboard(
                 }
             }
             if (result.isSuccess) {
-                dialog.dismiss(); Toast.makeText(activity,"Профиль сохранён",Toast.LENGTH_SHORT).show()
+                dialog.dismiss(); refreshInventory(); Toast.makeText(activity,"Профиль сохранён",Toast.LENGTH_SHORT).show()
             } else error.text = if (kind != 2 && result.exceptionOrNull() is IllegalArgumentException) result.exceptionOrNull()?.message else "Проверьте адрес и параметры профиля."
         } }
         dialog.show()

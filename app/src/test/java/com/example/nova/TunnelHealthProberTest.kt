@@ -34,6 +34,22 @@ class TunnelHealthProberTest {
     private fun probe(timeout: Long = 5000) = TunnelHealthProber(listOf(server.url("/test").toString()), digest, timeout)
     private fun response() = MockResponse().setBody(Buffer().write(payload))
 
+    @Test fun progressBelongsToCurrentFlightAndOnlyFinalDigestIsSuccess() {
+        val counts = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val probe = TunnelHealthProber(listOf(server.url("/progress").toString()),digest,5000) { counts.add(it) }
+        server.enqueue(response().throttleBody(12288, 550, TimeUnit.MILLISECONDS))
+        val flight = probe.request("route",client)
+        assertSame(flight,probe.request("route",client))
+        assertEquals(TunnelHealthProber.Status.HEALTHY, flight.await().status)
+        assertEquals(0, counts.first())
+        assertTrue(counts.size > 1)
+        assertTrue(counts.zipWithNext().all { (a,b) -> b > a && b < payload.size })
+        probe.invalidate()
+        server.enqueue(response().setResponseCode(503))
+        assertEquals(TunnelHealthProber.Status.BAD_RESPONSE,probe.request("next",client).await().status)
+        assertEquals(0,counts.last())
+    }
+
     @Test fun completeRangeAndSharedMeasurement() {
         server.enqueue(response().setResponseCode(206).setHeader("Content-Range", "bytes 0-36863/98304"))
         val probe = probe()

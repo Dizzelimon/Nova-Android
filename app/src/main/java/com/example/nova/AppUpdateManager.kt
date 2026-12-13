@@ -317,7 +317,7 @@ object AppUpdateManager {
 
     /** Что сказать человеку, когда за обновлением не пускает режим DNS. */
     const val DNS_MODE_BLOCK_MESSAGE: String =
-        "В режиме White обновления отключены: канал слишком узкий"
+        "Обновления приостановлены на время работы DNS-туннеля"
 
     /**
      * Идёт ли сейчас сеанс по DNS — и значит, наружу за обновлением ходить нельзя.
@@ -990,6 +990,7 @@ object AppUpdateManager {
      * же, что у тега.
      */
     private fun fetchMetadata(context: Context): ApkUpdateMetadata? {
+        if (BuildConfig.BUILD_TYPE == "community") return CommunityReleases.latest(context)
         val feed = fetchFeedMetadata()
         val release = fetchLatestReleaseByTag()
         if (feed == null) return release ?: fetchLatestGithubRelease()
@@ -1111,6 +1112,7 @@ object AppUpdateManager {
         metadata: ApkUpdateMetadata,
         allowMetered: Boolean,
     ): Boolean {
+        if (BuildConfig.BUILD_TYPE == "community" && !CommunityReleases.accepts(metadata)) return false
         val clientData = ClientData(context)
         if (getReadyDownloadedUpdate(context, clientData)?.version == metadata.version) {
             if (clientData.getServiceState() == NovaVpnService.STATE_STOPPED) {
@@ -2453,6 +2455,9 @@ object AppUpdateManager {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
         } ?: return null
+        if (BuildConfig.BUILD_TYPE == "community" &&
+            androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo) <= BuildConfig.VERSION_CODE.toLong()
+        ) return null
         return ParsedDownloadedApk(
             packageName = packageInfo.packageName.orEmpty(),
             versionName = packageInfo.versionName.orEmpty(),
@@ -2560,6 +2565,9 @@ object AppUpdateManager {
         expectedVersion: String,
         expectedSha256: String,
     ): DownloadedApkValidationResult {
+        if (BuildConfig.BUILD_TYPE == "community" && !CommunityReleases.checksum.matches(expectedSha256)) {
+            return DownloadedApkValidationResult(failureReason = "Нет контрольной суммы выпуска Community.")
+        }
         val parsedApk = inspectDownloadedApk(context, apkFile)
             ?: return DownloadedApkValidationResult(
                 failureReason = "Скачанный APK не читается Android PackageManager. Удаляем его как повреждённый.",

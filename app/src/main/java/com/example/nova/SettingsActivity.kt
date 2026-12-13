@@ -5231,7 +5231,7 @@ class SettingsActivity : AppCompatActivity() {
      */
     private fun openDownloadPage() {
 
-        val link = "https://nova.gratis/dl/nova-android"
+        val link = if (BuildConfig.BUILD_TYPE == "community") CommunityReleases.PAGE else "https://nova.gratis/dl/nova-android"
 
         try {
 
@@ -5259,7 +5259,7 @@ class SettingsActivity : AppCompatActivity() {
             .setTitle(NovaLanguage.tr(this, "Скачать последнюю версию"))
             .setItems(
                 arrayOf(
-                    NovaLanguage.tr(this, "С сайта"),
+                    if (BuildConfig.BUILD_TYPE == "community") "Открыть выпуски Community" else NovaLanguage.tr(this, "С сайта"),
                     NovaLanguage.tr(this, "С GitHub"),
                 )
             ) { _, which ->

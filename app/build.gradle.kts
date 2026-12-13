@@ -283,10 +283,10 @@ android {
             initWith(getByName("debug"))
             isDebuggable = false
             applicationIdSuffix = ".community"
-            versionNameSuffix = "-community.3"
+            versionNameSuffix = "-community.4"
             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             matchingFallbacks += listOf("debug")
-            buildConfigField("boolean", "UPDATER_ENABLED", "false")
+            // Inherit the flavor setting. Only GitHub builds check the Community release channel.
         }
     }
 
@@ -330,7 +330,7 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("community")) { variant ->
-        variant.outputs.forEach { it.versionCode.set(171) }
+        variant.outputs.forEach { it.versionCode.set(172) }
     }
 }
 
@@ -505,7 +505,6 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
     implementation(libs.androidx.core.ktx)
-    implementation("org.jsoup:jsoup:1.24.1")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     implementation(libs.androidx.appcompat)
     implementation(libs.material)

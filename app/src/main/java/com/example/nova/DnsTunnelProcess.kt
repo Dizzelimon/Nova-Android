@@ -35,14 +35,12 @@ import java.util.concurrent.atomic.AtomicReference
  * приём, которым живут Opera и tor, и та же причина, по которой он обязателен
  * (G154).
  */
-object DnsTunnelProcess : StormDnsEngine("dnstunnel") {
+object DnsTunnelProcess {
     const val BINARY = "libstormdns.so"
-}
-
-open class StormDnsEngine internal constructor(private val directoryName: String) {
+    private const val directoryName = "dnstunnel"
 
     /** Имя исполняемого файла в каталоге родных библиотек. */
-    private val binaryName = DnsTunnelProcess.BINARY
+    private const val binaryName = BINARY
 
     /**
      * Сколько ждём готовности.

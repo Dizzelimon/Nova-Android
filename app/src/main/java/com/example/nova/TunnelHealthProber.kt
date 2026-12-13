@@ -20,6 +20,7 @@ internal class TunnelHealthProber(
     private val sources: List<String> = controlSources,
     private val expectedHash: String = "67b8982d7ce00a194b73d4a4c9bebb1b8fa1741b465b6414b2dabe07fad3a105",
     private val timeoutMs: Long = 5_000,
+    private val onProgress: (Int) -> Unit = {},
 ) {
     enum class Status { HEALTHY, TSPU_FREEZE_DETECTED, SLOW, TIMEOUT, BAD_RESPONSE, NETWORK_ERROR, CANCELLED }
     data class Result(val status: Status, val bytes: Int, val firstByteMs: Long?, val durationMs: Long)
@@ -53,6 +54,7 @@ internal class TunnelHealthProber(
         @Volatile private var lastProgress = -1L
         @Volatile private var firstByte = -1L
         @Volatile private var count = 0
+        private var reportedAt = 0L
         @Volatile var result: Result? = null
             private set
         @Volatile var observed = false
@@ -129,6 +131,10 @@ internal class TunnelHealthProber(
                                 lastProgress = now()
                                 count += read
                                 digest.update(buffer, 0, read)
+                                if (count < SIZE && (reportedAt == 0L || lastProgress - reportedAt >= 450L)) {
+                                    reportedAt = lastProgress
+                                    report(this@Flight, count)
+                                }
                             }
                             val hash = digest.digest().joinToString("") { b -> "%02x".format(b) }
                             finish(when {
@@ -183,7 +189,15 @@ internal class TunnelHealthProber(
         }
         previous?.cancel()
         activeKey = key
-        return Flight(client, sources[source], slowDns).also { active = it; it.start() }
+        return Flight(client, sources[source], slowDns).also {
+            active = it
+            onProgress(0)
+            it.start()
+        }
+    }
+
+    @Synchronized private fun report(flight: Flight, count: Int) {
+        if (flight === active && flight.result == null) onProgress(count)
     }
 
     @Synchronized fun owns(flight: Flight) = active === flight

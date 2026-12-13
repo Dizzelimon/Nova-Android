@@ -29,6 +29,16 @@ class NovaBootReceiver : BroadcastReceiver() {
         // восстановления туннеля: подъём VPN занимает секунды, а экран должен
         // появиться сразу, иначе обновление выглядит как «ничего не произошло».
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            // Remove only the retired reader's notification channel and generated files.
+            if (android.os.Build.VERSION.SDK_INT >= 26) runCatching {
+                appContext.getSystemService(android.app.NotificationManager::class.java)
+                    ?.deleteNotificationChannel("standalone_proxy")
+            }
+            val oldProxy = java.io.File(appContext.filesDir, "standalone-dns")
+            for (file in listOf("client_config.toml", "client_resolvers.txt")) {
+                java.io.File(oldProxy, file).delete()
+            }
+            oldProxy.delete()
             AppUpdateManager.onPackageReplaced(appContext)
         }
 
