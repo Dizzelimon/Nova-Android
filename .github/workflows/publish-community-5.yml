@@ -1,0 +1,51 @@
+name: Publish verified Nova Community 5
+
+on:
+  push:
+    branches: [release/community-5]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'Dizzelimon/Nova-Android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .release/community-5
+      - name: Assemble both signed APKs and verify every asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 'https://github.com/Dizzelimon/Nova-Android/releases/download/v1.35.2-community.3/Nova-Android-1.35.2-community.3.apk' -o "$RUNNER_TEMP/base.apk"
+          cd .release/community-5
+          python3 restore.py "$RUNNER_TEMP/base.apk" "$RUNNER_TEMP/release"
+          cp Nova-Community-5.patch SHA256SUMS "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS
+          signer="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          for package in *.apk; do
+            "$signer" verify --min-sdk-version 24 --print-certs "$package" > "$RUNNER_TEMP/signature"
+            grep -F '9116a282872ffc09fdc68da26653efad51d2bbee14cb35f624d81359301572d0' "$RUNNER_TEMP/signature"
+          done
+      - name: Publish release and verify GitHub downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create v1.35.2-community.5 "$RUNNER_TEMP/release/"* \
+            --repo Dizzelimon/Nova-Android --latest \
+            --target 1ba186fd848abd06eec37cedbf9dfe3f19aac820 \
+            --title "Nova Android 1.35.2 Community 5" \
+            --notes-file .release/community-5/notes.md
+          gh release download v1.35.2-community.5 -R Dizzelimon/Nova-Android -D "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          sha256sum --check "$RUNNER_TEMP/release/SHA256SUMS"
+          gh api repos/Dizzelimon/Nova-Android/releases/latest --jq '.tag_name, (.assets[] | [.name,.size,.digest] | @tsv)'
+
