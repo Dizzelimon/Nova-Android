@@ -1,5 +1,8 @@
 package com.example.nova
 
+import com.example.nova.RouteTrace.Stage as TraceStage
+import com.example.nova.RouteTrace.Code as TraceCode
+
 import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.Notification
@@ -343,7 +346,9 @@ class NovaVpnService : OperaNativeVpnService() {
         applyTorSplitTunnelPolicy(this, data)
     }
 
-    private val surveys = NetworkSurveyMonitor { network, survey ->
+    private val surveys = NetworkSurveyMonitor(retrying = {
+        RouteTrace.record(this, TraceStage.REPEAT, TraceCode.INCONCLUSIVE, survey = it, chip = "")
+    }) { network, survey ->
         val cm = getSystemService(android.net.ConnectivityManager::class.java)
         val caps = network?.let { cm?.getNetworkCapabilities(it) }
         val kind = when {
@@ -360,6 +365,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
             survey.restricted?.let { ClientData(this).cacheRestrictedMobileStatus(network.toString(), it) }
         }
+        RouteTrace.record(this, TraceStage.SURVEY, RouteTrace.code(survey.mode.name), survey = survey, chip = "")
         if (lastSurveyMode != survey.mode) {
             lastSurveyMode = survey.mode
             LogManager.log("Проверка сети: ${survey.mode}; " +
@@ -372,7 +378,8 @@ class NovaVpnService : OperaNativeVpnService() {
         val network = selectUnderlyingNetwork(cm)
         synchronized(healthProber) {
             if (probeUnderlay != network) {
-                RouteStore.update(this, "network" to null, "survey" to null, "hosts" to null)
+                if (probeUnderlay != null) RouteTrace.record(this, TraceStage.SWITCH, TraceCode.CHANGED)
+                RouteStore.update(this, "network" to null, "survey" to null, "hosts" to null, "surveyAt" to null)
                 probeUnderlay = network
                 invalidateHealthProbe()
             }
@@ -380,6 +387,14 @@ class NovaVpnService : OperaNativeVpnService() {
         val captive = network != null && cm?.getNetworkCapabilities(network)?.hasCapability(
             android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
         return surveys.update(network, captive)
+    }
+
+    private fun recordProbe(result: TunnelHealthProber.Result, profile: Int = 0) {
+        val total = RouteStore.snapshot(this).optLong("probeBytes") + result.bytes
+        RouteStore.update(this, "probe" to result.status.name, "bytes" to result.bytes,
+            "first" to result.firstByteMs, "probeBytes" to total)
+        RouteTrace.record(this, TraceStage.PROBE, RouteTrace.code(result.status.name), profile,
+            result.bytes.toLong(), result.durationMs, result.firstByteMs ?: -1, result = result)
     }
 
     private fun invalidateHealthProbe() = synchronized(healthProber) {
@@ -434,7 +449,7 @@ class NovaVpnService : OperaNativeVpnService() {
             if (!current() || !healthProber.owns(flight)) return cancelled
             val newSample = lastPayloadResult !== result
             lastPayloadResult = result
-            if (newSample) RouteStore.update(this, "probe" to result.status.name, "bytes" to result.bytes, "first" to result.firstByteMs)
+            if (newSample) recordProbe(result)
             if (result.status == TunnelHealthProber.Status.TSPU_FREEZE_DETECTED) {
                 RouteStore.update(this, "reason" to "После TLS данные перестали поступать.", "lastFreeze" to System.currentTimeMillis())
                 if (restrictedStep) LocalAppProxyManager.restrictRoute(0)
@@ -1025,6 +1040,7 @@ class NovaVpnService : OperaNativeVpnService() {
         const val ACTION_VPN_PROCESS_DOOMED = "com.example.nova.VPN_PROCESS_DOOMED"
         const val ACTION_START_OPERA_ONLY = "START_OPERA_ONLY"
         const val ACTION_CONNECT_SMART = "CONNECT_SMART"
+        const val EXTRA_PROFILE_TEST = "nova.test_profiles"
         const val ACTION_RESTORE_LAST_SESSION = "RESTORE_LAST_SESSION"
         const val ACTION_REAPPLY_CURRENT_SESSION = "REAPPLY_CURRENT_SESSION"
 
@@ -1816,6 +1832,7 @@ class NovaVpnService : OperaNativeVpnService() {
     override fun onCreate() {
         super.onCreate()
         RouteStore.clear(this)
+        RouteTrace.record(this, TraceStage.RESTART)
         LogManager.setAppContext(this)
         DiagnosticSnapshot.attachVpnService(this)
         NovaRelay.attach(this)
@@ -2034,6 +2051,42 @@ class NovaVpnService : OperaNativeVpnService() {
         )
         foregroundNotificationActive = true
 
+        if (testingProfiles) return START_NOT_STICKY
+        if (intent?.action == ACTION_CONNECT_SMART && intent.getBooleanExtra(EXTRA_PROFILE_TEST, false)) {
+            if (isRunning || currentState != STATE_STOPPED || cleanupInProgress.get() ||
+                warpConfigDiscoveryRunning.get()) return if (isRunning) START_STICKY else START_NOT_STICKY
+            applyExplicitReapplyOverrides(intent, clientData)
+            cancelStopCleanupConfirmation()
+            isUserStopped = false
+            explicitStopRequested = false
+            suppressSessionRestore = true
+            val generation = beginConnectGeneration(stopExisting = false)
+            testingProfiles = true
+            isRunning = true
+            RouteStore.update(this, "profileTest" to true)
+            broadcastState(STATE_CONNECTING)
+            startSafeServiceThread("NovaProfileChecks") {
+                try {
+                    checkProfiles(clientData, generation)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } catch (_: Exception) {
+                    RouteTrace.record(this, TraceStage.FAILED, TraceCode.ENGINE_FAILED)
+                } finally {
+                    vpnConsistencyHandler.post {
+                        if (isConnectGenerationCurrent(generation)) {
+                            RouteStore.update(this, "profileTest" to null, "step" to null, "deadline" to null)
+                            isRunning = false
+                            broadcastState(STATE_STOPPED)
+                            finishForegroundShutdown()
+                            stopServiceSelf()
+                        }
+                        testingProfiles = false
+                    }
+                }
+            }
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_REFRESH_NOTIFICATION) {
             // Подробности могли только что выключить или включить в настройках —
             // вместе с ними заводится и останавливается тик пересчёта скорости.
@@ -2662,9 +2715,13 @@ class NovaVpnService : OperaNativeVpnService() {
                 RouteStore.update(this, "baseRx" to TrafficStats.getUidRxBytes(uid),
                     "baseTx" to TrafficStats.getUidTxBytes(uid), "since" to SystemClock.elapsedRealtime(),
                     "deadline" to null, "lastFreeze" to null, "failed" to null)
+                traffic.begin()
+                RouteStore.update(this, "appRx" to null, "appTx" to null)
+                RouteTrace.record(this, TraceStage.UP)
                 RouteStore.record(this, RouteJournal.Event.UP)
                 RouteJournal.alert(this, false)
             } else if (state == STATE_STOPPED) {
+                if (!RouteStore.snapshot(this).optBoolean("failed") && !testingProfiles) recordStop()
                 if (sessionWasUp && !explicitStopRequested && !isUserStopped && !suppressSessionRestore) {
                     if (previousState == STATE_CONNECTED) RouteStore.record(this, RouteJournal.Event.DROPPED)
                     RouteJournal.alert(this, true)
@@ -2684,7 +2741,7 @@ class NovaVpnService : OperaNativeVpnService() {
             currentTransportLabel,
             currentTransportNotice,
         )
-        if (state == STATE_CONNECTING || state == STATE_CONNECTED) {
+        if (!testingProfiles && (state == STATE_CONNECTING || state == STATE_CONNECTED)) {
             scheduleBackgroundKeepAlive(clientData, state)
         } else if (state == STATE_STOPPED) {
             cancelBackgroundKeepAlive()
@@ -3354,7 +3411,10 @@ class NovaVpnService : OperaNativeVpnService() {
         if (replacing == null) {
             restrictedStep = false
             RouteStore.update(this, "step" to null, "reason" to null, "failed" to null, "lastFreeze" to null,
-                "attempt" to null, "total" to null, "deadline" to null, "dnsProfile" to null, "lastIssue" to null)
+                "attempt" to null, "total" to null, "deadline" to null, "dnsProfile" to null, "lastIssue" to null,
+                "probeBytes" to 0L, "appTx" to null, "appRx" to null, "engineCause" to null,
+                "profileTest" to null, "testSummary" to null)
+            RouteTrace.record(this, TraceStage.START)
         }
         refreshNetworkSurvey()
         invalidateHealthProbe()
@@ -6406,7 +6466,7 @@ class NovaVpnService : OperaNativeVpnService() {
         try {
             try {
                 val survey = refreshNetworkSurvey()
-                if (RouteStore.choice(this) == RouteStore.Choice.AUTO) survey?.get(6, TimeUnit.SECONDS)
+                if (RouteStore.choice(this) == RouteStore.Choice.AUTO) survey?.get(13, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return
@@ -6418,6 +6478,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 LogManager.d("Не удалось проверить сеть. Используем сохранённый порядок транспортов.")
             }
             var mode = currentCascadeMode()
+            RouteTrace.record(this, TraceStage.PLAN, RouteTrace.code(RouteStore.choice(this).name))
             var chain = cascadeSteps(mode)
             var position = 0
             var skipped = 0
@@ -6456,6 +6517,12 @@ class NovaVpnService : OperaNativeVpnService() {
                 RouteStore.update(this, "restricted" to restrictedStep, "gateway" to false, "step" to chip,
                     "attempt" to position - skipped, "total" to chain.size - skipped, "deadline" to null,
                     "reason" to skip, "failed" to null, "dnsProfile" to null)
+                RouteStore.update(this, "engineCause" to null)
+                RouteTrace.record(this, if (skip == null) TraceStage.STEP else TraceStage.SKIP, when {
+                    skip == null -> TraceCode.NONE
+                    chip == "turn" && !TurnProcess.binary(this).canExecute() || chip == "nova" -> TraceCode.NO_ENGINE
+                    else -> TraceCode.NO_PROFILE
+                })
                 broadcastState(STATE_CONNECTING)
                 if (skip != null) {
                     skipped++
@@ -6509,9 +6576,21 @@ class NovaVpnService : OperaNativeVpnService() {
                     else -> RouteJournal.outcome(RouteStore.snapshot(this).optString("probe"),
                         outcome == AutoStepResult.TIMEOUT, currentState == STATE_CONNECTED)
                 }
+                val live = RouteStore.snapshot(this)
+                val cause = when {
+                    outcome == AutoStepResult.RECLASSIFIED -> TraceCode.CHANGED
+                    stepGeneration == frozenGeneration -> TraceCode.TSPU_FREEZE_DETECTED
+                    outcome == AutoStepResult.TIMEOUT -> TraceCode.TIMEOUT
+                    live.has("engineCause") -> RouteTrace.code(live.optString("engineCause"))
+                    currentState == STATE_CONNECTED -> TraceCode.LOST
+                    live.optString("probe") == "HEALTHY" -> TraceCode.TUN_FAILED
+                    else -> RouteTrace.code(live.optString("probe"))
+                }
+                RouteTrace.record(this, if (cause == TraceCode.CHANGED) TraceStage.SWITCH else TraceStage.FAILED,
+                    cause, ms = SystemClock.elapsedRealtime() - deadline + budget)
                 RouteStore.record(this, event)
                 RouteStore.update(this, "reason" to reason, "deadline" to null,
-                    "lastIssue" to ("${RouteJournal.name(chip)} · ${event.label}"))
+                    "lastIssue" to (RouteJournal.name(chip) + " · " + cause.label))
                 generation = beginConnectGeneration(replacing = stepGeneration)
                 if (generation < 0) return
                 try {
@@ -6540,6 +6619,7 @@ class NovaVpnService : OperaNativeVpnService() {
             }
         }
         if (exhausted && !isUserStopped && !explicitStopRequested && connectGeneration.get() == generation) {
+            RouteTrace.record(this, TraceStage.EXHAUSTED, chip = "")
             LogManager.log("Авто: ни один режим не поднялся.")
             RouteStore.update(this, "failed" to true)
             isRunning = false
@@ -6789,6 +6869,7 @@ class NovaVpnService : OperaNativeVpnService() {
             // Состояние меняется здесь напрямую, и `broadcastState(STOPPED)` дальше
             // перехода уже не видит — поэтому строка о нём пишется тут.
             if (currentState != STATE_STOPPED) {
+                recordStop(manualStopRequested)
                 logSessionStateChange(currentState, STATE_STOPPED, currentTransportLabel, currentTransportNotice)
             }
             currentState = STATE_STOPPED
@@ -8614,6 +8695,26 @@ class NovaVpnService : OperaNativeVpnService() {
         return protect(fd)
     }
 
+    private val traffic = TunnelTraffic()
+
+    private fun recordStop(manual: Boolean = false) {
+        val live = RouteStore.snapshot(this)
+        if (live.has("appRx")) RouteTrace.record(this, TraceStage.TRAFFIC, bytes = live.optLong("appRx") + live.optLong("appTx"))
+        RouteTrace.record(this, TraceStage.STOP, if (manual || explicitStopRequested || isUserStopped)
+            TraceCode.USER else TraceCode.LOST)
+    }
+
+    override fun onTun2ProxyTraffic(tx: Long, rx: Long) {
+        val generation = connectGeneration.get()
+        val totals = traffic.sample(tx, rx, currentState == STATE_CONNECTED) ?: return
+        vpnConsistencyHandler.post {
+            if (isConnectGenerationCurrent(generation) && currentState == STATE_CONNECTED && traffic.current(totals)) {
+                RouteStore.update(this, "appTx" to totals.tx, "appRx" to totals.rx)
+                if (totals.firstInbound) RouteTrace.record(this, TraceStage.TRAFFIC, bytes = totals.rx)
+            }
+        }
+    }
+
     override fun onTun2ProxyLog(message: String) {
         if (message.isNotBlank()) {
             if (DiagnosticLogNoise.isPerConnectionChatter(message)) {
@@ -9935,7 +10036,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 val (link, config) = rotation[cursor]
                 cursor = (cursor + 1) % rotation.size
                 tried++
-                if ("${config.host.lowercase(Locale.ROOT)}:${config.port}" in rejectedEndpoints) {
+                if (!whitelistOnly && "${config.host.lowercase(Locale.ROOT)}:${config.port}" in rejectedEndpoints) {
                     rejected += link
                     continue
                 }
@@ -9952,6 +10053,7 @@ class NovaVpnService : OperaNativeVpnService() {
 
                 // Активная ссылка двигается вместе с перебором: если службу убьют на
                 // середине, следующий запуск продолжит с того же места, а не с начала.
+                if (whitelistOnly) RouteTrace.record(this, TraceStage.PROFILE, TraceCode.OWN, tried)
                 if (!whitelistOnly) clientData.setVlessConfigLink(link)
                 broadcastState(STATE_CONNECTING)
                 LogManager.log(
@@ -9968,6 +10070,7 @@ class NovaVpnService : OperaNativeVpnService() {
                     "ошибка подготовки профиля (${e.javaClass.simpleName})"
                 }
                 if (startError.isNotBlank()) {
+                    if (whitelistOnly) RouteTrace.record(this, TraceStage.FAILED, TraceCode.CONFIG, tried)
                     XrayBridge.stop()
                     rejected += link
                     rejectedEndpoints += "${config.host.lowercase(Locale.ROOT)}:${config.port}"
@@ -10168,12 +10271,128 @@ class NovaVpnService : OperaNativeVpnService() {
     }
 
     /** Поднимает TUN и tun2proxy поверх уже работающего SOCKS5 на петле. */
+    @Volatile private var testingProfiles = false
+
+    /** Checks transports one at a time. Never establishes a TUN or publishes STATE_CONNECTED. */
+    private fun checkProfiles(data: ClientData, generation: Int) {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val network = selectUnderlyingNetwork(cm)
+        fun current() = isConnectGenerationCurrent(generation) && !isUserStopped &&
+            network != null && network == selectUnderlyingNetwork(cm)
+        RouteTrace.record(this, TraceStage.TEST)
+        val profiles = data.enabledVlessProfileLinks().mapNotNull { VlessConfig.parse(it) }
+            .filter(RuCdnProfile::isMarked)
+        val turn = RouteStore.turn(this)
+        val dns = DnsProfileStore.read(this).profiles.sortedBy { it.builtIn }
+        val count = profiles.size + (if (turn == null) 0 else 1) + dns.size
+        // Tie results to a measured network, including fast failures.
+        try { refreshNetworkSurvey()?.get(13, TimeUnit.SECONDS) }
+        catch (_: TimeoutException) { RouteTrace.record(this, TraceStage.SURVEY, TraceCode.TIMEOUT) }
+        catch (_: java.util.concurrent.CancellationException) { return }
+        catch (_: java.util.concurrent.ExecutionException) { RouteTrace.record(this, TraceStage.SURVEY, TraceCode.FAILED) }
+        var attempted = 0
+        var good = 0
+        var stopped = TraceCode.NONE
+        val checker = TunnelHealthProber(onProgress = { bytes ->
+            if (current()) RouteStore.update(this, "probe" to "READING", "bytes" to bytes)
+        })
+        fun probe(port: Int, ordinal: Int, slow: Boolean = false): TraceCode {
+            if (port !in 1..65535) return TraceCode.ENGINE_FAILED
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+            val client = probeClient.newBuilder().proxy(proxy).build()
+            RouteTrace.record(this, TraceStage.LISTENER, profile = ordinal)
+            for (mirror in 0..1) {
+                if (!current()) return TraceCode.CANCELLED
+                if (mirror > 0) RouteTrace.record(this, TraceStage.SECOND, profile = ordinal)
+                val flight = checker.request(Any(), client, slowDns = slow)
+                while (current() && flight.poll() == null) Thread.sleep(100)
+                if (!current()) return TraceCode.CANCELLED
+                val result = flight.await()
+                recordProbe(result, ordinal)
+                val code = RouteTrace.code(result.status.name)
+                if (mirror == 1 || code !in listOf(TraceCode.TIMEOUT, TraceCode.NETWORK_ERROR, TraceCode.BAD_RESPONSE))
+                    return code
+            }
+            return TraceCode.FAILED
+        }
+        fun check(chip: String, ordinal: Int, builtIn: Boolean = false, run: () -> TraceCode) {
+            if (!current() || stopped != TraceCode.NONE) return
+            attempted++
+            RouteStore.update(this, "step" to chip, "attempt" to attempted, "total" to count, "probe" to null,
+                "bytes" to null, "first" to null, "engineCause" to null, "reason" to "Запускаем проверку профиля…")
+            RouteTrace.record(this, TraceStage.PROFILE, if (builtIn) TraceCode.BUILTIN else TraceCode.OWN, ordinal)
+            val started = SystemClock.elapsedRealtime()
+            val result = try { run() } catch (e: InterruptedException) { throw e }
+                catch (_: Exception) { TraceCode.ENGINE_FAILED }
+                finally { checker.invalidate() }
+            if (!current()) return
+            RouteTrace.record(this, TraceStage.RESULT, result, ordinal, ms = SystemClock.elapsedRealtime() - started)
+            if (result == TraceCode.HEALTHY) good++
+            if (result == TraceCode.TSPU_FREEZE_DETECTED) stopped = result
+        }
+        if (network == null) stopped = TraceCode.OFFLINE
+        if (profiles.isEmpty()) RouteTrace.record(this, TraceStage.SKIP, TraceCode.NO_PROFILE, chip = "ru-cdn")
+        if (turn == null) RouteTrace.record(this, TraceStage.SKIP, TraceCode.NO_PROFILE, chip = "turn")
+        profiles.forEachIndexed { index, cfg ->
+            check("ru-cdn", index + 1) {
+                if (!XrayBridge.ensureLoaded()) return@check TraceCode.NO_ENGINE
+                val port = findEphemeralLoopbackPort() ?: return@check TraceCode.ENGINE_FAILED
+                XrayBridge.setProtector(this)
+                try {
+                    val error = XrayBridge.start(VlessXrayConfig.build(cfg, port), XrayGeoAssets.install(this))
+                    if (error.isNotBlank()) return@check TraceCode.CONFIG
+                    val deadline = SystemClock.elapsedRealtime() + 2500
+                    while (current() && SystemClock.elapsedRealtime() < deadline) {
+                        val ready = runCatching { java.net.Socket().use {
+                            it.connect(InetSocketAddress("127.0.0.1", port), 150)
+                        } }.isSuccess
+                        if (ready) return@check probe(port, index + 1)
+                        Thread.sleep(100)
+                    }
+                    TraceCode.ENGINE_FAILED
+                } finally { XrayBridge.stop() }
+            }
+        }
+        if (turn != null && network != null) check("turn", 1) {
+            if (!TurnProcess.binary(this).canExecute()) return@check TraceCode.NO_ENGINE
+            TurnProcess.start(this, network, turn).use { media ->
+                val deadline = SystemClock.elapsedRealtime() + 20_000
+                while (current() && !media.finished && (!media.up || media.port == 0) &&
+                    SystemClock.elapsedRealtime() < deadline) Thread.sleep(150)
+                when {
+                    media.finished -> TraceCode.ENGINE_FAILED
+                    !media.up -> TraceCode.TIMEOUT
+                    else -> probe(media.port, 1)
+                }
+            }
+        }
+        dns.forEachIndexed { index, profile ->
+            check("dns", index + 1, profile.builtIn) {
+                if (!profile.usable) return@check TraceCode.CONFIG
+                val plan = resolveDnsTunnelPlan(profile.id) ?: return@check TraceCode.NO_RESOLVERS
+                if (!current()) return@check TraceCode.CANCELLED
+                installSocketProtector()
+                try {
+                    val port = startDnsEngine(plan, generation, abort = { !current() })
+                    if (port == 0) RouteTrace.code(RouteStore.snapshot(this).optString("engineCause", "ENGINE_FAILED"))
+                    else probe(port, index + 1, true)
+                } finally { stopDnsTunnelQuietly() }
+            }
+        }
+        if (!isConnectGenerationCurrent(generation) || isUserStopped) return
+        if (network != null && !current()) stopped = TraceCode.CHANGED
+        val suffix = if (stopped == TraceCode.NONE) "" else " · " + stopped.label
+        RouteStore.update(this, "testSummary" to "Проверено $attempted из $count · работают $good$suffix")
+        RouteTrace.record(this, TraceStage.FINISHED, stopped, chip = "")
+    }
+
     private fun runTurnPhase(data: ClientData, generation: Int) {
         val network = selectUnderlyingNetwork(getSystemService(android.net.ConnectivityManager::class.java)) ?: return
         val profile = RouteStore.turn(this) ?: return
         setCurrentBackend(BACKEND_TURN)
         currentTransportLabel = "WebRTC / TURN"
         broadcastState(STATE_CONNECTING)
+        RouteTrace.record(this, TraceStage.ENGINE, TraceCode.OWN, 1, chip = "turn")
         TurnProcess.start(this, network, profile).use { media ->
             var established = false
             var verified = false
@@ -10184,6 +10403,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 if (established && operaTunThread?.isAlive != true) return
                 if (media.up && media.port > 0) {
                     if (!established) {
+                        RouteTrace.record(this, TraceStage.LISTENER, chip = "turn")
                         turnPort = media.port
                         if (!startProxyTunnel(data, turnPort, BACKEND_TURN, "Nova TURN", "NovaTurnTun")) return
                         established = true
@@ -10200,6 +10420,7 @@ class NovaVpnService : OperaNativeVpnService() {
                     lostAt = 0L
                 } else if (established) {
                     if (lostAt == 0L) {
+                        RouteTrace.record(this, TraceStage.MEDIA, TraceCode.LOST, chip = "turn")
                         lostAt = now
                         verified = false
                         invalidateHealthProbe()
@@ -10220,8 +10441,10 @@ class NovaVpnService : OperaNativeVpnService() {
         sessionName: String = "NovaVlessVPN",
         threadName: String = "NovaVlessTunThread",
     ): Boolean {
+        RouteTrace.record(this, TraceStage.TUN)
         val descriptor = establishProxyTunnelInterface(clientData, socksPort, backendLabel, sessionName)
         if (descriptor == null) {
+            RouteTrace.record(this, TraceStage.FAILED, TraceCode.TUN_FAILED)
             LogManager.log("Не удалось поднять VPN-интерфейс для $backendLabel.")
             return false
         }
@@ -10248,6 +10471,7 @@ class NovaVpnService : OperaNativeVpnService() {
                     3,
                 )
                 operaTunLastExitCode = exitCode
+                RouteTrace.record(this, TraceStage.EXIT, if (exitCode == 0) TraceCode.NONE else TraceCode.LOST)
                 LogManager.log("[tun2proxy] $backendLabel завершён с кодом $exitCode")
             } catch (t: Throwable) {
                 operaTunLastExitCode = -1
@@ -10871,7 +11095,12 @@ class NovaVpnService : OperaNativeVpnService() {
         // он выставляет её заново по своим правилам.
         setTelegramTransparentProxyConfigCompat(enabled = false, profile = "off")
         LogManager.log("DNS: обходы для Telegram (WSS-ретрансляция) на паузе на время режима DNS.")
-        val plan = resolveDnsTunnelPlan(profileId) ?: return false
+        val plan = resolveDnsTunnelPlan(profileId) ?: run {
+            RouteTrace.record(this, TraceStage.FAILED, TraceCode.CONFIG, chip = "dns")
+            return false
+        }
+        RouteTrace.record(this, TraceStage.PROFILE, if (plan.profile.builtIn) TraceCode.BUILTIN else TraceCode.OWN,
+            DnsProfileStore.read(this).whitelistCandidates().indexOfFirst { it.id == plan.profile.id } + 1, chip = "dns")
         val profile = plan.profile
         if (restrictedStep) RouteStore.update(this, "dnsProfile" to profile.name,
             "reason" to "Запускаем DNS-туннель…")
@@ -10887,8 +11116,14 @@ class NovaVpnService : OperaNativeVpnService() {
         // dnstt, и его поднимает ядро; `stormdns://` и `cottendns://` — общий
         // секрет и свой шифр, и это отдельный клиент отдельным процессом.
         invalidateHealthProbe()
+        RouteTrace.record(this, TraceStage.ENGINE, chip = "dns")
         val socksPort = startDnsEngine(plan, connectGenerationId)
-        if (socksPort == 0) return false
+        if (socksPort == 0) {
+            if (!RouteStore.snapshot(this).has("engineCause"))
+                RouteTrace.record(this, TraceStage.FAILED, TraceCode.ENGINE_FAILED, chip = "dns")
+            return false
+        }
+        RouteTrace.record(this, TraceStage.LISTENER, chip = "dns")
         dnsSocksPort = socksPort
         if (!verifyDnsRoute(socksPort, connectGenerationId)) {
             stopDnsTunnelQuietly()
@@ -10939,7 +11174,8 @@ class NovaVpnService : OperaNativeVpnService() {
      *        сети: tun2proxy уже смотрит на прежний порт, и движок, вставший на
      *        тот же, подхватывает трафик без пересборки VPN-интерфейса.
      */
-    private fun startDnsEngine(plan: DnsTunnelPlan, connectGenerationId: Int, preferredPort: Int = 0): Int =
+    private fun startDnsEngine(plan: DnsTunnelPlan, connectGenerationId: Int, preferredPort: Int = 0,
+        abort: () -> Boolean = { isUserStopped || !isConnectGenerationCurrent(connectGenerationId) }): Int =
         when (plan.profile.engine) {
             DnsProfileImport.Engine.DNSTT ->
                 startCoreDnsTunnel(plan.endpoint, plan.resolvers, preferredPort)
@@ -10949,7 +11185,7 @@ class NovaVpnService : OperaNativeVpnService() {
                 profile = plan.profile,
                 resolvers = plan.resolvers,
                 logger = { LogManager.log(it) },
-                shouldAbort = { isUserStopped || !isConnectGenerationCurrent(connectGenerationId) },
+                shouldAbort = abort,
                 preferredPort = preferredPort,
             )
         }
@@ -11026,6 +11262,7 @@ class NovaVpnService : OperaNativeVpnService() {
             TunnelHealthProber.Status.TIMEOUT, TunnelHealthProber.Status.NETWORK_ERROR,
             TunnelHealthProber.Status.BAD_RESPONSE -> {
                 if (isUserStopped || !isConnectGenerationCurrent(generation)) return false
+                RouteTrace.record(this, TraceStage.SECOND, chip = "dns")
                 invalidateHealthProbe() // advances to the other control host
                 RouteStore.update(this, "reason" to "Проверяем второй контрольный сервер…")
                 hasLocalSocksConnectivity(port, generation)

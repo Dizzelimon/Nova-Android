@@ -68,6 +68,7 @@ internal class SpeedChart(context: Context) : View(context) {
     private var tx = -1L
     private var count = 0
 
+    private var tunnel = false
     fun reset() {
         previous = 0
         rx = -1
@@ -81,8 +82,14 @@ internal class SpeedChart(context: Context) : View(context) {
         val now = SystemClock.elapsedRealtime()
         if (start <= 0 || start > now) { reset(); return "" }
         if (start != since) { reset(); since = start }
-        val currentRx = TrafficStats.getUidRxBytes(Process.myUid())
-        val currentTx = TrafficStats.getUidTxBytes(Process.myUid())
+        val measured = live.has("appRx") && live.has("appTx")
+        if (live.optBoolean("restricted") && !measured) {
+            reset()
+            return DashboardMetrics.clock(now - start) + " · Нет замера трафика туннеля"
+        }
+        if (measured != tunnel) { reset(); tunnel = measured }
+        val currentRx = if (measured) live.optLong("appRx") else TrafficStats.getUidRxBytes(Process.myUid())
+        val currentTx = if (measured) live.optLong("appTx") else TrafficStats.getUidTxBytes(Process.myUid())
         val elapsed = now - previous
         val down = DashboardMetrics.rate(currentRx, rx, elapsed)
         val up = DashboardMetrics.rate(currentTx, tx, elapsed)
@@ -93,8 +100,9 @@ internal class SpeedChart(context: Context) : View(context) {
         }
         val baseRx = live.optLong("baseRx", -1)
         val baseTx = live.optLong("baseTx", -1)
-        val used = if (baseRx in 0..currentRx && baseTx in 0..currentTx)
-            "   ·   Nova ${DashboardMetrics.size(currentRx - baseRx + currentTx - baseTx)}" else ""
+        val used = if (measured) "   ·   Через туннель " + DashboardMetrics.size(currentRx + currentTx)
+            else if (baseRx in 0..currentRx && baseTx in 0..currentTx)
+            "   ·   Всего Nova ${DashboardMetrics.size(currentRx - baseRx + currentTx - baseTx)}" else ""
         val time = DashboardMetrics.clock(now - start)
         if (down == null || up == null) return time + used
         samples.copyInto(samples, 0, 1)

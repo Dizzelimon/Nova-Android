@@ -6168,15 +6168,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun prepareVpn(existingFlowGeneration: Int? = null) {
-        val foreignVpnActive = findCurrentVpnNetwork() != null &&
-            !isStartFlowActive &&
-            getPersistedServiceState() == NovaVpnService.STATE_STOPPED
-        val intent = VpnService.prepare(this)
-        if (intent != null) {
-            if (foreignVpnActive) {
-                LogManager.log("Обнаружен другой активный VPN. Android попросит заменить его на Nova.")
+    // A separate result key prevents a pending test from starting a normal VPN after recreation.
+    private val profileConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK && VpnService.prepare(this) == null) {
+            startProfileDiagnostics()
+        } else {
+            Toast.makeText(this, "Проверка отменена", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    internal fun startProfileDiagnostics() {
+        if (isStartFlowActive || vpnState != NovaVpnService.STATE_STOPPED || findCurrentVpnNetwork() != null) {
+            Toast.makeText(this, "Сначала отключи активный VPN", Toast.LENGTH_LONG).show()
+            return
+        }
+        val consent = VpnService.prepare(this)
+        if (consent != null) {
+            if (!VpnConsent.request(profileConsent, consent)) {
+                Toast.makeText(this, VpnConsent.UNAVAILABLE_HINT, Toast.LENGTH_LONG).show()
             }
+            return
+        }
+        registerAndStart(beginStartFlow("Проверяем профили БС"), testProfiles = true)
+    }
+
+    private fun prepareVpn(existingFlowGeneration: Int? = null) {
+        val visibleVpn = findCurrentVpnNetwork()
+        val intent = VpnService.prepare(this)
+        if (visibleVpn != null) {
+            val caps = getSystemService(ConnectivityManager::class.java)?.getNetworkCapabilities(visibleVpn)
+            val owner = extractVpnOwnerUid(caps)
+            val foreign = owner != null && owner != applicationInfo.uid
+            if (foreign || owner == null && intent != null) {
+                RouteTrace.record(this, if (foreign) RouteTrace.Stage.CONFLICT else RouteTrace.Stage.UNKNOWN_VPN, chip = "")
+                Toast.makeText(this, if (foreign) "Активен другой VPN. Android может отключить его."
+                    else "Обнаружен VPN. Android может попросить заменить его.", Toast.LENGTH_LONG).show()
+            }
+        }
+        if (intent != null) {
             pendingVpnPermissionFlowGeneration = existingFlowGeneration
             if (!VpnConsent.request(vpnPermissionLauncher, intent)) {
                 pendingVpnPermissionFlowGeneration = null
@@ -6190,7 +6219,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun registerAndStart(existingFlowGeneration: Int? = null) {
+    private fun registerAndStart(existingFlowGeneration: Int? = null, testProfiles: Boolean = false) {
         val flowGeneration = when {
             existingFlowGeneration != null && isStartFlowCurrent(existingFlowGeneration) -> existingFlowGeneration
             isStartFlowActive -> startFlowGeneration.get()
@@ -6209,6 +6238,23 @@ class MainActivity : AppCompatActivity() {
         seedConnectingAttemptProgress(currentTunnelBackend)
         pendingStatusText = buildConnectingStatusText()
         LogManager.log("Подготовка к подключению...")
+        // The service chooses the cascade. WARP registration belongs to its own step.
+        if (testProfiles || (clientData.getExitRegionPreference() == "auto" && !clientData.isImportedWarpOnlyModeEnabled())) {
+            try {
+                updateUiByState(NovaVpnService.STATE_CONNECTING)
+                startExplicitVpnService(Intent(this, NovaVpnService::class.java).apply {
+                    action = NovaVpnService.ACTION_CONNECT_SMART
+                    applyCurrentPreferenceExtras(this)
+                    putExtra(NovaVpnService.EXTRA_PROFILE_TEST, testProfiles)
+                })
+            } catch (_: Exception) {
+                RouteTrace.record(this, RouteTrace.Stage.FAILED, RouteTrace.Code.ENGINE_FAILED, chip = "")
+                markServiceStoppedLocally()
+                cancelStartFlow()
+                Toast.makeText(this, "Android не запустил службу VPN", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
 
         val warpAllowed = clientData.shouldUseWarpTransport()
         val operaAllowed = clientData.shouldAllowOperaTransport()

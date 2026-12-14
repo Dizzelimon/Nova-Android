@@ -45,7 +45,14 @@ internal class WhitelistDetector {
             val external = readings.filterNot { it.target.domestic }
             val externalOk = external.count { it.outcome == Outcome.TLS_OK }
             val domesticOk = readings.count { it.target.domestic && it.outcome == Outcome.TLS_OK }
+            // An isolated refused connection can be a closed port. Require all three
+            // distinct external targets and an independent domestic quorum.
+            val allRefused = external.size == 3 && external.all { it.outcome == Outcome.REFUSED } &&
+                external.map { it.target.host }.distinct().size == 3 &&
+                readings.filter { it.target.domestic && it.outcome == Outcome.TLS_OK }
+                    .map { it.target.host }.distinct().size >= 2
             val mode = when {
+                allRefused -> Mode.WHITELIST
                 externalOk >= 2 -> Mode.NORMAL
                 domesticOk >= 2 && external.size >= 2 && externalOk == 0 &&
                     external.count { it.outcome == Outcome.TIMEOUT || it.outcome == Outcome.DROPPED } >= 2 -> Mode.WHITELIST

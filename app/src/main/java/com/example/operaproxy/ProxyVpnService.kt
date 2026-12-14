@@ -7,6 +7,7 @@ import java.io.File
 open class ProxyVpnService : VpnService() {
 
     open fun onTun2ProxyLog(message: String) {}
+    open fun onTun2ProxyTraffic(tx: Long, rx: Long) {}
 
     companion object {
         private enum class WrapperMode {

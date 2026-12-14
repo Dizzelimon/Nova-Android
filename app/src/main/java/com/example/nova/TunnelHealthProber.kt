@@ -23,7 +23,12 @@ internal class TunnelHealthProber(
     private val onProgress: (Int) -> Unit = {},
 ) {
     enum class Status { HEALTHY, TSPU_FREEZE_DETECTED, SLOW, TIMEOUT, BAD_RESPONSE, NETWORK_ERROR, CANCELLED }
-    data class Result(val status: Status, val bytes: Int, val firstByteMs: Long?, val durationMs: Long)
+    enum class Phase(val label: String) {
+        OPEN("установка соединения"), TLS("TLS"), HEADERS("ожидание HTTP"), BODY("получение данных"),
+        DIGEST("проверка хеша"), DNS("ошибка DNS"), REFUSED("отказ в соединении"), CERT("ошибка TLS")
+    }
+    data class Result(val status: Status, val bytes: Int, val firstByteMs: Long?, val durationMs: Long,
+                      val phase: Phase = Phase.OPEN, val responseCode: Int = 0)
 
     companion object {
         private val controlSources = listOf(
@@ -50,6 +55,8 @@ internal class TunnelHealthProber(
         private val start = now()
         private val done = CountDownLatch(1)
         private var deadline: java.util.concurrent.ScheduledFuture<*>? = null
+        @Volatile private var phase = Phase.OPEN
+        @Volatile private var responseCode = 0
         @Volatile private var tlsAt = -1L
         @Volatile private var lastProgress = -1L
         @Volatile private var firstByte = -1L
@@ -64,8 +71,12 @@ internal class TunnelHealthProber(
         private val call = client.newBuilder()
             .callTimeout(flightTimeout, TimeUnit.MILLISECONDS)
             .eventListener(object : EventListener() {
+                override fun secureConnectStart(call: Call) { phase = Phase.TLS }
                 override fun secureConnectEnd(call: Call, handshake: Handshake?) {
-                    if (handshake != null) tlsAt = now()
+                    if (handshake != null) {
+                        tlsAt = now()
+                        phase = Phase.HEADERS
+                    }
                 }
             }).build().newCall(Request.Builder().url(url)
                 .header("Range", "bytes=0-${SIZE - 1}")
@@ -86,7 +97,8 @@ internal class TunnelHealthProber(
         @Synchronized private fun finish(status: Status): Result {
             result?.let { return it }
             finishedAt = now()
-            val value = Result(status, count, firstByte.takeIf { it >= 0 }?.minus(start), finishedAt - start)
+            val value = Result(status, count, firstByte.takeIf { it >= 0 }?.minus(start), finishedAt - start,
+                phase, responseCode)
             result = value
             deadline?.cancel(false)
             done.countDown()
@@ -100,11 +112,18 @@ internal class TunnelHealthProber(
             }, (start + flightTimeout - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    phase = when (e) {
+                        is java.net.UnknownHostException -> Phase.DNS
+                        is java.net.ConnectException -> Phase.REFUSED
+                        is javax.net.ssl.SSLException -> Phase.CERT
+                        else -> phase
+                    }
                     finish(if (e is InterruptedIOException || now() - start >= flightTimeout) timedOut() else Status.NETWORK_ERROR)
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     response.use {
+                        responseCode = it.code
                         val body = it.body
                         val validRange = it.code == 206 && it.header("Content-Range")
                             ?.matches(Regex("bytes 0-${SIZE - 1}/(?:[0-9]+|\\*)", RegexOption.IGNORE_CASE)) == true
@@ -113,6 +132,7 @@ internal class TunnelHealthProber(
                             finish(Status.BAD_RESPONSE)
                             return
                         }
+                        phase = Phase.BODY
                         val digest = MessageDigest.getInstance("SHA-256")
                         val buffer = ByteArray(4096)
                         try {
@@ -136,6 +156,7 @@ internal class TunnelHealthProber(
                                     report(this@Flight, count)
                                 }
                             }
+                            phase = Phase.DIGEST
                             val hash = digest.digest().joinToString("") { b -> "%02x".format(b) }
                             finish(when {
                                 now() - start >= flightTimeout -> Status.SLOW

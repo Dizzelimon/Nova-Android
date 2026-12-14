@@ -11,6 +11,7 @@ JavaVM* g_vm = nullptr;
 std::mutex g_state_mutex;
 jobject g_service_ref = nullptr;
 jmethodID g_log_method = nullptr;
+jmethodID g_traffic_method = nullptr;
 
 JNIEnv* getEnv(bool* attached) {
     if (attached != nullptr) *attached = false;
@@ -35,6 +36,7 @@ void clearServiceRef(JNIEnv* env) {
     }
     g_service_ref = nullptr;
     g_log_method = nullptr;
+    g_traffic_method = nullptr;
 }
 
 void setServiceRef(JNIEnv* env, jobject service) {
@@ -46,6 +48,7 @@ void setServiceRef(JNIEnv* env, jobject service) {
     g_service_ref = env->NewGlobalRef(service);
     jclass cls = env->GetObjectClass(service);
     g_log_method = env->GetMethodID(cls, "onTun2ProxyLog", "(Ljava/lang/String;)V");
+    g_traffic_method = env->GetMethodID(cls, "onTun2ProxyTraffic", "(JJ)V");
     env->DeleteLocalRef(cls);
 }
 
@@ -58,7 +61,7 @@ void logCallback(enum Tun2proxyVerbosity /*verbosity*/, const char* message, voi
     jmethodID logMethod = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
-        serviceRef = g_service_ref;
+        if (g_service_ref) serviceRef = env->NewLocalRef(g_service_ref);
         logMethod = g_log_method;
     }
 
@@ -72,9 +75,30 @@ void logCallback(enum Tun2proxyVerbosity /*verbosity*/, const char* message, voi
         env->DeleteLocalRef(jMessage);
     }
 
+    if (serviceRef) env->DeleteLocalRef(serviceRef);
     if (attached) {
         g_vm->DetachCurrentThread();
     }
+}
+
+void trafficCallback(const Tun2proxyTrafficStatus* status, void*) {
+    if (!status) return;
+    bool attached = false;
+    JNIEnv* env = getEnv(&attached);
+    if (!env) return;
+    jobject service = nullptr;
+    jmethodID method = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_service_ref) service = env->NewLocalRef(g_service_ref);
+        method = g_traffic_method;
+    }
+    if (service && method) {
+        env->CallVoidMethod(service, method, static_cast<jlong>(status->tx), static_cast<jlong>(status->rx));
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (service) env->DeleteLocalRef(service);
+    if (attached) g_vm->DetachCurrentThread();
 }
 
 }  // namespace
@@ -95,6 +119,7 @@ Java_com_example_operaproxy_ProxyVpnService_nativeStartTun2proxy(
 
     setServiceRef(env, service);
     tun2proxy_set_log_callback(logCallback, nullptr);
+    tun2proxy_set_traffic_status_callback(1, trafficCallback, nullptr);
 
     const char* proxyUrlChars = env->GetStringUTFChars(proxyUrl, nullptr);
     const auto rc = tun2proxy_with_fd_run(

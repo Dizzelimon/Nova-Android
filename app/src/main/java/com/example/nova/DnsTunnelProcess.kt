@@ -201,6 +201,14 @@ object DnsTunnelProcess {
             if (alive(started)) "движок не дошёл до готовности за ${READY_TIMEOUT_MS / 1000} с"
             else "движок завершился, не открыв порт"
         }
+        val cause = when (failure.get()) {
+            "ни одна несущая не дошла до точки выхода" -> RouteTrace.Code.DNS_MTU
+            "список несущих пуст" -> RouteTrace.Code.NO_RESOLVERS
+            "" -> if (alive(started)) RouteTrace.Code.DNS_READY_TIMEOUT else RouteTrace.Code.DNS_EXIT
+            else -> RouteTrace.Code.ENGINE_FAILED
+        }
+        RouteStore.update(context, "engineCause" to cause.name)
+        RouteTrace.record(context, RouteTrace.Stage.ENGINE, cause, chip = "dns")
         logger("DNS: туннель не поднялся — $reason.")
         stop(logger)
         return 0

@@ -266,7 +266,9 @@ internal class RouteDashboard(
         val failed = !active && !pending && live.optBoolean("failed")
         val frozen = (pending || active) && live.optString("probe") == "TSPU_FREEZE_DETECTED"
         val accent = when { frozen || failed -> red; restricted || white -> amber; else -> green }
+        val testing = pending && live.optBoolean("profileTest")
         status.text = when {
+            testing -> "Проверка профилей БС · VPN выключен"
             failed -> "Подключение не удалось"
             frozen -> "Передача остановилась"
             active && restricted -> "Белые списки  ·  Подключено"
@@ -297,6 +299,7 @@ internal class RouteDashboard(
             }
             active || pending -> DashboardMetrics.probe(live)
             failed -> live.optString("lastIssue").ifBlank { "Проверь сеть и доступные профили" }
+            live.has("testSummary") -> live.optString("testSummary")
             white -> inventory
             selected == RouteStore.Choice.AUTO -> "Nova проверит сеть и выберет маршрут"
             selected == RouteStore.Choice.FREE -> "WARP, MASQUE, Opera и Tor"
@@ -317,12 +320,14 @@ internal class RouteDashboard(
             else -> ""
         }
         reason.visibility = if (reason.text.isBlank()) View.GONE else View.VISIBLE
+        val volume = live.optLong("probeBytes") + if (checking) live.optInt("bytes") else 0
+        val control = if (volume > 0) "Контрольные загрузки · " + DashboardMetrics.size(volume) else ""
         if (active) {
-            metrics.text = chart.sample(live, accent)
+            metrics.text = listOf(chart.sample(live, accent), control).filter { it.isNotBlank() }.joinToString("\n")
             if (!prefs.chart) chart.visibility = View.GONE
         } else {
             chart.reset()
-            metrics.text = ""
+            metrics.text = if (pending || failed || live.has("testSummary")) control else ""
         }
         metrics.visibility = if (metrics.text.isBlank()) View.GONE else View.VISIBLE
         action.text = when {
@@ -349,7 +354,7 @@ internal class RouteDashboard(
                 button.background = background(if (!enabled) surface else if (index == 1) 0xff392912.toInt() else 0xff10372f.toInt())
             }
         }
-        modeButtons.forEach { it.isEnabled = action.isEnabled }
+        modeButtons.forEach { it.isEnabled = action.isEnabled && !testing }
         if (inspector?.isShowing == true) details.text = diagnosticText(live)
         if (updates.parent != null && nextUpdateCheck <= SystemClock.elapsedRealtime()) {
             val version = data.getLastUpdateVersion()
@@ -373,11 +378,39 @@ internal class RouteDashboard(
         details.text = diagnosticText(RouteStore.snapshot(activity))
         inspector = AlertDialog.Builder(activity).setTitle("Диагностика сети")
             .setView(scroll).setPositiveButton("Готово", null)
+            .setNegativeButton("Тест БС") { _, _ ->
+                if (sessionIsRunning()) {
+                    Toast.makeText(activity, "Сначала отключи VPN", Toast.LENGTH_LONG).show()
+                } else {
+                    AlertDialog.Builder(activity).setTitle("Проверить профили БС?")
+                        .setMessage("Nova проверит CDN, TURN и DNS по очереди. VPN останется выключенным. " +
+                            "Каждый профиль скачивает до двух порций по 36 КБ плюс служебный трафик. " +
+                            "Для DNS может понадобиться несколько минут. Результаты останутся в журнале.")
+                        .setPositiveButton("Проверить") { _, _ -> activity.startProfileDiagnostics() }
+                        .setNegativeButton("Отмена", null).show()
+                }
+            }
             .setNeutralButton("Поделиться") { _, _ ->
-                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-                    .putExtra(Intent.EXTRA_TEXT, diagnosticText(RouteStore.snapshot(activity), true))
-                runCatching { activity.startActivity(Intent.createChooser(send, "Отчёт без личных данных")) }
-                    .onFailure { Toast.makeText(activity,"Нет приложения для отправки",Toast.LENGTH_SHORT).show() }
+                val report = diagnosticText(RouteStore.snapshot(activity), true)
+                kotlin.concurrent.thread(name = "NovaExportTrace") {
+                    val uri = runCatching {
+                        val folder = java.io.File(activity.cacheDir, "logs").apply { mkdirs() }
+                        folder.listFiles()?.filter { it.name.startsWith("Nova-route-") }?.forEach { it.delete() }
+                        val export = java.io.File(folder, "Nova-route-" + System.currentTimeMillis() + ".log")
+                        export.writeText(report)
+                        androidx.core.content.FileProvider.getUriForFile(activity, activity.packageName + ".provider", export)
+                    }.getOrNull()
+                    handler.post {
+                        if (activity.isFinishing || activity.isDestroyed) return@post
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        if (uri != null) {
+                            send.putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            send.clipData = android.content.ClipData.newRawUri("Nova", uri)
+                        } else send.putExtra(Intent.EXTRA_TEXT, report)
+                        runCatching { activity.startActivity(Intent.createChooser(send, "Отчёт о подключениях")) }
+                            .onFailure { Toast.makeText(activity,"Нет приложения для отправки",Toast.LENGTH_SHORT).show() }
+                    }
+                }
             }.setOnDismissListener { inspector = null }.show()
     }
 
@@ -396,7 +429,12 @@ internal class RouteDashboard(
         append(inspection(live))
         DashboardMetrics.probe(live).takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
         append("\n\nПрофили БС\n").append(inventory)
-        append("\n\nПоследние события\n").append(RouteJournal.summary(RouteStore.history(activity)))
+        if (live.has("testSummary") && !exporting) append("\n").append(live.optString("testSummary"))
+        if (live.has("appRx")) append("\nТуннель · ↓ ").append(DashboardMetrics.size(live.optLong("appRx")))
+            .append(" ↑ ").append(DashboardMetrics.size(live.optLong("appTx")))
+        if (live.has("probeBytes")) append("\nКонтрольные загрузки · ").append(DashboardMetrics.size(live.optLong("probeBytes")))
+        append("\n\nЖурнал Nova · до 160 событий за 7 дней\n").append(RouteTrace.report(activity, short = !exporting))
+        append("\n\nПоследние подключения\n").append(RouteJournal.summary(RouteStore.history(activity)))
     }
     private fun inspection(live: JSONObject) = buildString {
         append(live.optString("network", "Тип сети пока неизвестен")).append(" • ")

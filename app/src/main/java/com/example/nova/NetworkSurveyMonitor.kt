@@ -8,7 +8,10 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
 /** A network change invalidates the previous future before a new survey can publish. */
-internal class NetworkSurveyMonitor(private val publish: (Network?, WhitelistDetector.Survey) -> Unit) {
+internal class NetworkSurveyMonitor(
+    private val retrying: (WhitelistDetector.Survey) -> Unit = {},
+    private val publish: (Network?, WhitelistDetector.Survey) -> Unit,
+) {
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "NovaNetworkSurvey").apply { isDaemon = true } }
     private val detector = WhitelistDetector()
     private var selected: Network? = null
@@ -34,7 +37,16 @@ internal class NetworkSurveyMonitor(private val publish: (Network?, WhitelistDet
             val result = when {
                 network == null -> WhitelistDetector.Survey(WhitelistDetector.Mode.OFFLINE)
                 captive -> WhitelistDetector.Survey(WhitelistDetector.Mode.CAPTIVE_PORTAL)
-                else -> detector.detect(network)
+                else -> confirmSurvey(
+                    measure = { detector.detect(network) },
+                    beforeRetry = { first ->
+                        synchronized(this) {
+                            if (token != revision) throw InterruptedException()
+                            retrying(first)
+                        }
+                        Thread.sleep(650)
+                    }
+                )
             }
             synchronized(this) {
                 if (revision == token) {
@@ -52,4 +64,16 @@ internal class NetworkSurveyMonitor(private val publish: (Network?, WhitelistDet
         pending?.cancel(true)
         executor.shutdownNow()
     }
+}
+
+
+/** One additional sample on ambiguous evidence. Never blend observations across networks. */
+internal fun confirmSurvey(
+    measure: () -> WhitelistDetector.Survey,
+    beforeRetry: (WhitelistDetector.Survey) -> Unit,
+): WhitelistDetector.Survey {
+    val first = measure()
+    if (first.mode != WhitelistDetector.Mode.INCONCLUSIVE) return first
+    beforeRetry(first)
+    return measure()
 }

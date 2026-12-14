@@ -69,6 +69,8 @@ class TunnelHealthProberTest {
         server.enqueue(response().throttleBody(16384, 4, TimeUnit.SECONDS))
         val result = probe(1700).request("route", client).await()
         assertEquals(TunnelHealthProber.Status.TSPU_FREEZE_DETECTED, result.status)
+        assertEquals(TunnelHealthProber.Phase.BODY, result.phase)
+        assertEquals(200, result.responseCode)
         assertEquals(16384, result.bytes)
         assertTrue(result.durationMs < 2500)
     }

@@ -124,6 +124,8 @@ object DiagnosticSnapshot {
                 addAll(exits)
             }
             add("")
+            add("--- Nova · журнал подключений ---")
+            add(RouteTrace.report(context))
             add("--- logs ---")
             val persisted = LogManager.getPersistedLogs(maxLogChars)
             if (persisted.isBlank()) {

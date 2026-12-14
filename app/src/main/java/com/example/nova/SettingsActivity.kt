@@ -1084,6 +1084,8 @@ class SettingsActivity : AppCompatActivity() {
         btnClearLogs.setOnClickListener {
 
             LogManager.clearCapturedLogs()
+            RouteTrace.clear(this)
+            File(cacheDir, "logs").listFiles()?.filter { it.name.startsWith("Nova-route-") }?.forEach { it.delete() }
 
             Toast.makeText(this, NovaLanguage.tr(this, "Логи успешно стёрты"), Toast.LENGTH_SHORT).show()
 
