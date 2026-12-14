@@ -267,10 +267,14 @@ internal class RouteDashboard(
         val frozen = (pending || active) && live.optString("probe") == "TSPU_FREEZE_DETECTED"
         val accent = when { frozen || failed -> red; restricted || white -> amber; else -> green }
         val testing = pending && live.optBoolean("profileTest")
+        val recovering = pending && live.optBoolean("dnsRecovering")
+        val dnsQuality = live.optString("dnsQuality")
         status.text = when {
             testing -> "Проверка профилей БС · VPN выключен"
             failed -> "Подключение не удалось"
             frozen -> "Передача остановилась"
+            recovering -> "Восстанавливаем DNS-туннель"
+            active && dnsQuality == "retry" -> "Проверяем стабильность связи"
             active && restricted -> "Белые списки  ·  Подключено"
             active -> "VPN подключён"
             pending && restricted -> "Белые списки  ·  Подключение"
@@ -292,6 +296,9 @@ internal class RouteDashboard(
         }
         val checking = live.optString("probe") == "READING"
         probe.text = when {
+            active && dnsQuality == "retry" -> "Первая проба не прошла. Проверяем второй сервер…"
+            active && dnsQuality == "flow" -> "Проба не прошла, но туннель получил данные"
+            recovering && !checking -> live.optString("reason").ifBlank { "Проверяем связь…" }
             pending && !checking && !live.has("probe") -> when (live.optString("survey")) {
                 "OFFLINE" -> "Ждём подключения к сети"
                 "CAPTIVE_PORTAL" -> "Войди в сеть Wi-Fi через браузер"
@@ -311,6 +318,7 @@ internal class RouteDashboard(
         if (checking) bars.progress = live.optInt("bytes")
         reason.text = when {
             failed && live.optBoolean("restricted") -> "Доступные маршруты закончились. Подробности в диагностике."
+            recovering -> "VPN-интерфейс сохранён"
             pending -> listOf(
                 live.optInt("attempt").takeIf { it > 0 }?.let { "Попытка $it" }.orEmpty(),
                 live.optString("dnsProfile"),
@@ -354,7 +362,7 @@ internal class RouteDashboard(
                 button.background = background(if (!enabled) surface else if (index == 1) 0xff392912.toInt() else 0xff10372f.toInt())
             }
         }
-        modeButtons.forEach { it.isEnabled = action.isEnabled && !testing }
+        modeButtons.forEach { it.isEnabled = action.isEnabled && !testing && !recovering }
         if (inspector?.isShowing == true) details.text = diagnosticText(live)
         if (updates.parent != null && nextUpdateCheck <= SystemClock.elapsedRealtime()) {
             val version = data.getLastUpdateVersion()

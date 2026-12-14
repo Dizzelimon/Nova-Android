@@ -14,6 +14,9 @@ internal object RouteTrace {
     const val LIMIT = 160
     const val MAX_AGE = 7L * 24 * 60 * 60 * 1000
     enum class Stage(val label: String) {
+        RETRY("Повторная проба через второе зеркало"), FLOW("Входящие данные продолжают поступать"),
+        REPAIR("Восстановление DNS без отключения VPN"), RESTORED("DNS восстановлен"),
+        PAUSE("Ожидание сети"), REBUILD("Перезапуск службы VPN"), ENGINE_EXIT("Остановка DNS-движка"),
         START("Запуск"), REPEAT("Повторная проверка сети"), SURVEY("Проверка сети"),
         CONFLICT("Активен другой VPN"), UNKNOWN_VPN("Обнаружен VPN, владелец неизвестен"),
         PLAN("Выбран режим"), STEP("Начало попытки"), SKIP("Пропуск"), PROFILE("Профиль"),
@@ -144,7 +147,7 @@ internal object RouteTrace {
                 opened = false
             }
             if (stage in listOf(Stage.START, Stage.TEST)) opened = true
-            if (stage in listOf(Stage.FINISHED, Stage.EXHAUSTED, Stage.STOP)) opened = false
+            if (stage in listOf(Stage.FINISHED, Stage.EXHAUSTED, Stage.STOP, Stage.REBUILD)) opened = false
             lines += buildString {
                 append(fmt.format(Date(r.optLong("at")))).append("  ").append(stage.label)
                 r.optString("chip").takeIf { it in chips }?.let { append(" · ").append(RouteJournal.name(it)) }

@@ -83,6 +83,20 @@ class TunnelHealthProberTest {
         assertTrue(result.durationMs >= 5000)
     }
 
+    @Test fun dnsAllowsSilenceLongerThanDefaultTenSecondSocketTimeout() {
+        val configured = java.util.concurrent.atomic.AtomicReference<List<Int>>()
+        val traced = client.newBuilder().addInterceptor { chain ->
+            configured.set(listOf(chain.connectTimeoutMillis(), chain.readTimeoutMillis(), chain.writeTimeoutMillis()))
+            chain.proceed(chain.request())
+        }.build()
+        server.enqueue(response().setHeadersDelay(10_600, TimeUnit.MILLISECONDS))
+        val result = probe().request("delayed", traced, slowDns = true).await()
+        assertEquals(List(3) { TunnelHealthProber.DNS_TIMEOUT_MS.toInt() }, configured.get())
+        assertEquals(TunnelHealthProber.Status.HEALTHY, result.status)
+        assertEquals(36_864, result.bytes)
+        assertTrue(result.durationMs >= 10_000 && result.durationMs < TunnelHealthProber.DNS_TIMEOUT_MS)
+    }
+
     @Test fun continuousSlowTransferIsReportedSeparately() {
         server.enqueue(response().throttleBody(2048, 180, TimeUnit.MILLISECONDS))
         val result = probe(1500).request("route", client).await()

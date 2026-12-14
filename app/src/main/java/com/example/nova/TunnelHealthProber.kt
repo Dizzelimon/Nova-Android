@@ -69,6 +69,15 @@ internal class TunnelHealthProber(
         @Volatile var finishedAt = 0L
             private set
         private val call = client.newBuilder()
+            // The default 10 s socket timeout used to terminate a 22 s DNS probe early.
+            // One wall-clock deadline still covers connection, TLS and the complete body.
+            .apply {
+                if (slowDns) {
+                    connectTimeout(flightTimeout, TimeUnit.MILLISECONDS)
+                    readTimeout(flightTimeout, TimeUnit.MILLISECONDS)
+                    writeTimeout(flightTimeout, TimeUnit.MILLISECONDS)
+                }
+            }
             .callTimeout(flightTimeout, TimeUnit.MILLISECONDS)
             .eventListener(object : EventListener() {
                 override fun secureConnectStart(call: Call) { phase = Phase.TLS }

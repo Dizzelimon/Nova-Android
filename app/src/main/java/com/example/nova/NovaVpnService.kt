@@ -2709,7 +2709,10 @@ class NovaVpnService : OperaNativeVpnService() {
         if (state == STATE_CONNECTED && currentBackendLabel != BACKEND_TURN) releaseTurnGuard()
         if (state == STATE_STOPPED && (explicitStopRequested || isUserStopped)) releaseTurnGuard()
         if (previousState != state) {
-            if (state == STATE_CONNECTED) {
+            if (state == STATE_CONNECTED && liveDnsHealth() != null && sessionWasUp) {
+                // In-place DNS repairs keep the original TUN and its counters.
+                RouteStore.update(this, "deadline" to null, "failed" to null)
+            } else if (state == STATE_CONNECTED) {
                 sessionWasUp = true
                 val uid = applicationInfo.uid
                 RouteStore.update(this, "baseRx" to TrafficStats.getUidRxBytes(uid),
@@ -2817,6 +2820,7 @@ class NovaVpnService : OperaNativeVpnService() {
         }
 
         scheduleBackgroundKeepAlive(clientData, persistedState)
+        if (dnsOwnsHealth() && isRunning && !explicitStopRequested) return START_STICKY
         // Брошенная подготовка продолжается отсюда: `broadcastState(CONNECTED)`
         // случается один раз за сеанс, а связь могла пропасть на его середине.
         // Сердцебиение — единственная точка, которая повторяется, пока сеанс жив.
@@ -3408,6 +3412,8 @@ class NovaVpnService : OperaNativeVpnService() {
             preferGracefulOperaStopOnce = true
         }
         dnsRouteProfileId = null
+        dnsHealth = null
+        RouteStore.update(this, "dnsRecovering" to null, "dnsQuality" to null)
         if (replacing == null) {
             restrictedStep = false
             RouteStore.update(this, "step" to null, "reason" to null, "failed" to null, "lastFreeze" to null,
@@ -4272,6 +4278,10 @@ class NovaVpnService : OperaNativeVpnService() {
     }
 
     private fun noteTransportConnectivityLoss(source: String, message: String) {
+        if (dnsOwnsHealth()) {
+            liveDnsHealth()?.hint(SystemClock.elapsedRealtime())
+            return
+        }
         val normalizedMessage = message.trim()
         if (normalizedMessage.isBlank()) return
         if (!isRunning || isUserStopped || explicitStopRequested || cleanupInProgress.get() || suppressSessionRestore) {
@@ -4429,6 +4439,10 @@ class NovaVpnService : OperaNativeVpnService() {
         dedupeMs: Long,
         logMessage: String,
     ) {
+        if (dnsOwnsHealth()) {
+            liveDnsHealth()?.hint(SystemClock.elapsedRealtime())
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         if (
             lastAcceleratedRecoveryReason == triggerReason &&
@@ -6638,7 +6652,9 @@ class NovaVpnService : OperaNativeVpnService() {
             if (generation == frozenGeneration) return AutoStepResult.FAILED
             if (!isConnectGenerationCurrent(generation)) return AutoStepResult.ABORTED
             val latest = CascadePolicy.effective(mode, currentCascadeMode())
-            if (latest != null && latest != mode) return AutoStepResult.RECLASSIFIED
+            val waitingForSignal = liveDnsHealth() != null &&
+                (latest == WhitelistDetector.Mode.OFFLINE || latest == WhitelistDetector.Mode.CAPTIVE_PORTAL)
+            if (latest != null && latest != mode && !waitingForSignal) return AutoStepResult.RECLASSIFIED
             if (autoStepFailed) return AutoStepResult.FAILED
             if (currentState == STATE_CONNECTED) connected = true
             if (!connected) {
@@ -8710,6 +8726,7 @@ class NovaVpnService : OperaNativeVpnService() {
         vpnConsistencyHandler.post {
             if (isConnectGenerationCurrent(generation) && currentState == STATE_CONNECTED && traffic.current(totals)) {
                 RouteStore.update(this, "appTx" to totals.tx, "appRx" to totals.rx)
+                liveDnsHealth()?.inbound(totals.rx, SystemClock.elapsedRealtime())
                 if (totals.firstInbound) RouteTrace.record(this, TraceStage.TRAFFIC, bytes = totals.rx)
             }
         }
@@ -11119,6 +11136,7 @@ class NovaVpnService : OperaNativeVpnService() {
         RouteTrace.record(this, TraceStage.ENGINE, chip = "dns")
         val socksPort = startDnsEngine(plan, connectGenerationId)
         if (socksPort == 0) {
+            if (isUserStopped || !isConnectGenerationCurrent(connectGenerationId)) return true
             if (!RouteStore.snapshot(this).has("engineCause"))
                 RouteTrace.record(this, TraceStage.FAILED, TraceCode.ENGINE_FAILED, chip = "dns")
             return false
@@ -11156,14 +11174,14 @@ class NovaVpnService : OperaNativeVpnService() {
             stopDnsTunnelQuietly()
             return true
         }
-        dnsRouteProfileId = profile.id.takeIf { profileId != null }
+        dnsRouteProfileId = profile.id
         if (restrictedStep) RouteStore.update(this, "reason" to null)
         markSuccessfulTunnelProbe()
         broadcastState(STATE_CONNECTED)
         LogManager.log(
             "DNS активен: профиль «${profile.name}», локальный SOCKS5 на 127.0.0.1:$socksPort."
         )
-        startDnsTunnelHeartbeat(connectGenerationId)
+        startDnsTunnelHeartbeat(connectGenerationId, profile.engine == DnsProfileImport.Engine.COTTEN)
         return true
     }
 
@@ -11205,51 +11223,34 @@ class NovaVpnService : OperaNativeVpnService() {
      * порту — интерфейс и tun2proxy остаются, приложения видят лишь оборванные
      * соединения.
      *
-     * @return `true` — движок снова на месте (или нас отменили); `false` —
-     *         на месте не вышло, и нужен полный путь.
+     * Полная проверка ответа обязательна перед повторным открытием раздачи.
      */
-    private fun restartDnsEngineInPlace(connectGenerationId: Int): Boolean {
-        val port = dnsSocksPort
-        val tunThread = operaTunThread
-        if (
-            port !in 1..65535 ||
-            currentBackendLabel != BACKEND_DNS ||
-            !operaFallbackActive ||
-            tunThread == null ||
-            !tunThread.isAlive ||
-            tun2proxyForceStopAtMs != 0L
-        ) {
-            return false
-        }
-        if (!dnsPhaseActive.compareAndSet(false, true)) {
-            LogManager.log("DNS: фаза уже идёт в этом процессе — второй заход не заводим.")
-            return true
-        }
+    private fun restartDnsEngineInPlace(
+        generation: Int,
+        port: Int,
+        network: android.net.Network,
+    ): Boolean {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        fun cancelled() = isUserStopped || !isConnectGenerationCurrent(generation) ||
+            currentBackendLabel != BACKEND_DNS || network != selectUnderlyingNetwork(cm)
+        if (cancelled() || port !in 1..65535 || !operaFallbackActive ||
+            operaTunThread?.isAlive != true || tun2proxyForceStopAtMs != 0L) return false
+        if (!dnsPhaseActive.compareAndSet(false, true)) return false
         try {
-            LogManager.log("DNS: смена сети — перезапускаем движок на порту $port, VPN-интерфейс не трогаем.")
             val plan = resolveDnsTunnelPlan(dnsRouteProfileId) ?: return false
+            if (cancelled()) return false
             stopDnsTunnelQuietly()
             invalidateHealthProbe()
-            val restarted = startDnsEngine(plan, connectGenerationId, preferredPort = port)
-            if (isUserStopped || !isConnectGenerationCurrent(connectGenerationId)) return true
+            if (cancelled()) return false
+            val restarted = startDnsEngine(plan, generation, preferredPort = port, abort = ::cancelled)
+            if (cancelled()) return false
             if (restarted != port) {
-                LogManager.log(
-                    "DNS: движок не встал на прежний порт $port (получено $restarted) — " +
-                        "переходим к полному переподключению."
-                )
                 if (restarted != 0) stopDnsTunnelQuietly()
                 return false
             }
             dnsSocksPort = port
-            if (!verifyDnsRoute(port, connectGenerationId)) {
-                stopDnsTunnelQuietly()
-                return false
-            }
-            markSuccessfulTunnelProbe()
-            broadcastState(STATE_CONNECTED)
-            LogManager.log("DNS активен: профиль «${plan.profile.name}», движок перезапущен без пересборки туннеля.")
-            startDnsTunnelHeartbeat(connectGenerationId)
-            return true
+            RouteTrace.record(this, TraceStage.LISTENER, chip = "dns")
+            return verifyDnsRoute(port, generation) && !cancelled() && operaTunThread?.isAlive == true
         } finally {
             dnsPhaseActive.set(false)
         }
@@ -11271,12 +11272,181 @@ class NovaVpnService : OperaNativeVpnService() {
         }
     }
 
-    /** Shares the timed payload receipt with other service watchdogs. */
-    private fun startDnsTunnelHeartbeat(connectGenerationId: Int) {
+    @Volatile private var dnsHealth: DnsSessionHealth? = null
+
+    private fun liveDnsHealth() = dnsHealth?.takeIf {
+        it.generation == connectGeneration.get() && currentBackendLabel == BACKEND_DNS
+    }
+
+    /** The generic watchdog must not consume the same failed DNS flight twice. */
+    private fun dnsOwnsHealth() = currentBackendLabel == BACKEND_DNS &&
+        (dnsPhaseActive.get() || liveDnsHealth() != null)
+
+    private fun startDnsTunnelHeartbeat(generation: Int, externalEngine: Boolean) {
+        if (!isConnectGenerationCurrent(generation) || currentState != STATE_CONNECTED) return
+        val owner = DnsSessionHealth(generation, SystemClock.elapsedRealtime())
+        val initialNetwork = probeUnderlay
+        val port = dnsSocksPort
+        dnsHealth = owner
         startSafeServiceThread("NovaDnsHeartbeat") {
-            while (!isUserStopped && isConnectGenerationCurrent(connectGenerationId) && currentBackendLabel == BACKEND_DNS) {
-                if (hasLocalSocksConnectivity(dnsSocksPort, connectGenerationId)) markSuccessfulTunnelProbe()
-                Thread.sleep(30_000L)
+            try {
+                watchDnsSession(owner, port, initialNetwork, externalEngine)
+            } finally {
+                if (dnsHealth === owner) dnsHealth = null
+            }
+        }
+    }
+
+    /** Only this worker probes an established DNS tunnel. A repair keeps the cascade generation,
+     * TUN, original loopback port and profile, including when DNS was selected by Auto. */
+    private fun watchDnsSession(
+        health: DnsSessionHealth,
+        port: Int,
+        initialNetwork: android.net.Network?,
+        externalEngine: Boolean,
+    ) {
+        val generation = health.generation
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val data = ClientData(this)
+        fun now() = SystemClock.elapsedRealtime()
+        fun current() = !isUserStopped && isRunning && isConnectGenerationCurrent(generation) &&
+            liveDnsHealth() === health && (currentState == STATE_CONNECTED || currentState == STATE_CONNECTING)
+        fun totalRx() = RouteStore.snapshot(this).optLong("appRx")
+        var network = initialNetwork
+        var waiting = false
+        var repairCount = 0
+        var repairAfter = 0L
+        var repairNeeded = false
+        var missingTunAt = 0L
+        var hadVpn = false
+        var checkVpnAt = 0L
+        fun pause(message: String) {
+            RouteStore.update(this, "dnsRecovering" to true, "reason" to message, "deadline" to null)
+            if (currentState == STATE_CONNECTED) broadcastState(STATE_CONNECTING)
+        }
+        fun restored(start: Long) {
+            if (!current()) return
+            markSuccessfulTunnelProbe()
+            if (!hasRecentSuccessfulTunnelProbe()) return
+            val wasPaused = currentState == STATE_CONNECTING
+            if (wasPaused) broadcastState(STATE_CONNECTED)
+            if (!current() || currentState != STATE_CONNECTED) return
+            health.restored(now(), totalRx())
+            if (wasPaused) {
+                RouteTrace.record(this, TraceStage.RESTORED, ms = now() - start, chip = "dns")
+                RouteStore.record(this, RouteJournal.Event.RECOVERED)
+            }
+            RouteStore.update(this, "dnsRecovering" to null, "dnsQuality" to null, "engineCause" to null,
+                "reason" to null, "deadline" to null)
+            repairCount = 0
+            repairAfter = 0L
+            repairNeeded = false
+        }
+        fun giveUp(cause: TraceCode) {
+            if (!current()) return
+            RouteTrace.record(this, TraceStage.FAILED, cause, chip = "dns")
+            RouteStore.update(this, "engineCause" to cause.name, "dnsRecovering" to null,
+                "dnsQuality" to null, "reason" to cause.label, "deadline" to null)
+            if (restrictedStep) LocalAppProxyManager.restrictRoute(0)
+            if (!data.getAutoReconnect()) {
+                cleanupAndStop(forceServiceTeardown = true)
+            } else {
+                RouteTrace.record(this, TraceStage.REBUILD, cause, chip = "dns")
+                triggerReconnectForNetworkChange(data, failedDnsGeneration = generation)
+            }
+        }
+
+        while (current()) {
+            Thread.sleep(1_000L)
+            if (!current()) return
+            val selected = selectUnderlyingNetwork(cm)
+            val captive = selected != null && cm?.getNetworkCapabilities(selected)?.hasCapability(
+                android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+            if (selected == null || captive) {
+                if (!waiting) {
+                    waiting = true
+                    invalidateHealthProbe()
+                    pause(if (captive) "Войди в сеть Wi-Fi" else "Ждём возврата сети")
+                    RouteTrace.record(this, TraceStage.PAUSE, if (captive) TraceCode.CAPTIVE_PORTAL else TraceCode.OFFLINE)
+                }
+                continue
+            }
+            if (waiting || selected != network) {
+                network = selected
+                waiting = false
+                repairCount = 0
+                repairAfter = 0L
+                missingTunAt = 0L
+                checkVpnAt = 0L
+                refreshNetworkSurvey()
+                invalidateHealthProbe()
+                health.networkChanged(now(), totalRx())
+                pause("Сеть вернулась. Проверяем DNS-туннель…")
+            }
+            if (!current()) return
+            if (now() >= checkVpnAt) {
+                val vpn = findCurrentVpnNetwork(cm)
+                if (vpn != null && isVpnNetworkNotForeign(cm, vpn)) {
+                    hadVpn = true
+                    missingTunAt = 0
+                } else if (hadVpn && missingTunAt == 0L) missingTunAt = now()
+                checkVpnAt = now() + 4_000L
+            }
+            if (operaTunThread?.isAlive != true || (missingTunAt > 0L && now() - missingTunAt >= 8_000L)) {
+                giveUp(TraceCode.TUN_FAILED)
+                return
+            }
+            if (missingTunAt > 0L) continue
+            if (!repairNeeded && externalEngine && !DnsTunnelProcess.isRunning()) {
+                RouteTrace.record(this, TraceStage.ENGINE_EXIT, TraceCode.DNS_EXIT, chip = "dns")
+                repairNeeded = true
+            }
+            if (!repairNeeded && health.checkDue(now())) {
+                val started = now()
+                val sample = payloadProbe(socksPort = port, generation = generation) ?: continue
+                if (!current() || network != selectUnderlyingNetwork(cm)) continue
+                when (health.observe(sample, now())) {
+                    DnsSessionHealth.Decision.PASS -> restored(started)
+                    DnsSessionHealth.Decision.IGNORE -> continue
+                    DnsSessionHealth.Decision.FROZEN -> return
+                    DnsSessionHealth.Decision.KEEP_TRAFFIC -> {
+                        RouteTrace.record(this, TraceStage.FLOW, bytes = totalRx(), chip = "dns")
+                        RouteStore.update(this, "dnsQuality" to "flow")
+                    }
+                    DnsSessionHealth.Decision.RETRY -> {
+                        RouteTrace.record(this, TraceStage.RETRY, RouteTrace.code(sample.status.name),
+                            bytes = totalRx(), chip = "dns")
+                        RouteStore.update(this, "dnsQuality" to "retry")
+                        invalidateHealthProbe()
+                    }
+                    DnsSessionHealth.Decision.REPAIR -> repairNeeded = true
+                }
+            }
+            if (!repairNeeded || now() < repairAfter || !current()) continue
+            if (!data.getAutoReconnect() || repairCount >= 2) {
+                giveUp(TraceCode.LOST)
+                return
+            }
+            repairCount++
+            val started = now()
+            pause("Восстанавливаем DNS · попытка $repairCount из 2")
+            RouteTrace.record(this, TraceStage.REPAIR, TraceCode.RESTARTING, chip = "dns")
+            RouteStore.update(this, "engineCause" to null, "dnsQuality" to null)
+            val ok = try {
+                restartDnsEngineInPlace(generation, port, selected)
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (!current()) return
+            if (network != selectUnderlyingNetwork(cm)) continue
+            if (ok) restored(started)
+            if (repairNeeded) {
+                repairAfter = now() + 4_000L
+                RouteTrace.record(this, TraceStage.FAILED,
+                    RouteTrace.code(RouteStore.snapshot(this).optString("engineCause", "FAILED")),
+                    ms = now() - started, chip = "dns")
             }
         }
     }
@@ -16562,6 +16732,7 @@ class NovaVpnService : OperaNativeVpnService() {
     }
 
     private fun reconcileSystemVpnConsistency() {
+        if (dnsOwnsHealth() && currentState != STATE_STOPPED) return
         if (frozenGeneration == connectGeneration.get()) return
         if (cleanupInProgress.get() || warpConfigDiscoveryRunning.get()) return
         // Режим релея: системный VPN, если он есть, принадлежит другому приложению.
@@ -17029,7 +17200,12 @@ class NovaVpnService : OperaNativeVpnService() {
         )
     }
 
-    private fun triggerReconnectForNetworkChange(clientData: ClientData) {
+    private fun triggerReconnectForNetworkChange(clientData: ClientData, failedDnsGeneration: Int? = null) {
+        if (failedDnsGeneration == null && dnsOwnsHealth()) {
+            liveDnsHealth()?.hint(SystemClock.elapsedRealtime())
+            return
+        }
+        if (failedDnsGeneration != null && !isConnectGenerationCurrent(failedDnsGeneration)) return
         if (frozenGeneration == connectGeneration.get()) return
         if (reconnectingForNetworkChange) return
         reconnectingForNetworkChange = true
@@ -17037,9 +17213,11 @@ class NovaVpnService : OperaNativeVpnService() {
         acquireRecoveryWakeLock("network-reconnect", 12_000L)
         startSafeServiceThread("NovaNetworkReconnect") {
             try {
+                if (failedDnsGeneration != null && !isConnectGenerationCurrent(failedDnsGeneration)) return@startSafeServiceThread
                 if (isUserStopped || explicitStopRequested || cleanupInProgress.get()) return@startSafeServiceThread
                 val connectivityManager = getSystemService(android.net.ConnectivityManager::class.java)
                 val selectedUnderlying = selectUnderlyingNetwork(connectivityManager)
+                if (failedDnsGeneration == null && dnsOwnsHealth()) return@startSafeServiceThread
                 if (!isUsableUnderlyingNetwork(connectivityManager, selectedUnderlying)) {
                     LogManager.log(
                         "Подложная сеть сейчас недоступна. Ложный реконнект не запускаем и не тратим попытки."
@@ -17058,24 +17236,8 @@ class NovaVpnService : OperaNativeVpnService() {
                 )
                 broadcastState(STATE_CONNECTING)
                 val regionPreference = normalizeRegionPreference(clientData.getExitRegionPreference())
-                if (regionPreference == ConnectionSelectorPolicy.CHIP_DNS) {
-                    // Сначала — без разборки интерфейса: иначе остановка tun2proxy
-                    // обрекает процесс (см. [restartDnsEngineInPlace]).
-                    val inPlaceGeneration = beginConnectGeneration(stopExisting = false)
-                    // Новое поколение сбросило флаг, а подъём движка идёт до
-                    // минуты: без флага следующий сигнал сторожа отменил бы этот
-                    // подъём и упёрся бы в занятую фазу — и не поднял бы никто.
-                    reconnectingForNetworkChange = true
-                    val restored = try {
-                        restartDnsEngineInPlace(inPlaceGeneration)
-                    } finally {
-                        reconnectingForNetworkChange = false
-                    }
-                    if (restored) return@startSafeServiceThread
-                    if (isUserStopped || !isConnectGenerationCurrent(inPlaceGeneration)) {
-                        return@startSafeServiceThread
-                    }
-                }
+                // Active DNS sessions already attempted recovery on the original port in watchDnsSession.
+                if (failedDnsGeneration != null && !isConnectGenerationCurrent(failedDnsGeneration)) return@startSafeServiceThread
                 val connectGenerationId = beginConnectGeneration(stopExisting = true)
                 if (tun2proxyForceStopAtMs != 0L) {
                     // Разборка звала tun2proxy_stop: через две секунды библиотека
@@ -17320,6 +17482,7 @@ class NovaVpnService : OperaNativeVpnService() {
     }
 
     private fun evaluateConnectingRestartNeed(reason: String) {
+        if (dnsOwnsHealth()) return
         if (!isRunning || isUserStopped || explicitStopRequested || cleanupInProgress.get() || suppressSessionRestore || warpConfigDiscoveryRunning.get()) {
             return
         }
@@ -17454,6 +17617,7 @@ class NovaVpnService : OperaNativeVpnService() {
     }
 
     private fun evaluateNetworkRecoveryNeed(reason: String) {
+        if (dnsOwnsHealth()) return
         if (frozenGeneration == connectGeneration.get()) return
         if (!isRunning || isUserStopped || explicitStopRequested || cleanupInProgress.get() || suppressSessionRestore || warpConfigDiscoveryRunning.get()) {
             return

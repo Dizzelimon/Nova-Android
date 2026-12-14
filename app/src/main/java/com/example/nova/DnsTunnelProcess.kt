@@ -188,29 +188,32 @@ object DnsTunnelProcess {
             if (ready.await(500, TimeUnit.MILLISECONDS)) break
             if (shouldAbort()) {
                 logger("DNS: подъём движка прерван — отключение по ходу перебора несущих.")
-                stop(logger)
+                if (process.get() === started) stop(logger)
                 return 0
             }
             if (!alive(started)) break
         }
 
+        // A stop also wakes ready via the pump's finally block. It is not a timeout.
+        if (shouldAbort()) {
+            if (process.get() === started) stop(logger)
+            return 0
+        }
         val resolved = listenPort.get()
-        if (resolved != 0) return resolved
+        if (resolved != 0 && process.get() === started && alive(started)) return resolved
 
-        val reason = failure.get().ifEmpty {
-            if (alive(started)) "движок не дошёл до готовности за ${READY_TIMEOUT_MS / 1000} с"
-            else "движок завершился, не открыв порт"
+        val cause = DnsSessionHealth.startupFailure(
+            shouldAbort(), failure.get(), alive(started), android.os.SystemClock.elapsedRealtime() >= deadline
+        )
+        if (cause == RouteTrace.Code.CANCELLED) {
+            if (process.get() === started) stop(logger)
+            return 0
         }
-        val cause = when (failure.get()) {
-            "ни одна несущая не дошла до точки выхода" -> RouteTrace.Code.DNS_MTU
-            "список несущих пуст" -> RouteTrace.Code.NO_RESOLVERS
-            "" -> if (alive(started)) RouteTrace.Code.DNS_READY_TIMEOUT else RouteTrace.Code.DNS_EXIT
-            else -> RouteTrace.Code.ENGINE_FAILED
-        }
+        val reason = failure.get().ifEmpty { cause.label }
         RouteStore.update(context, "engineCause" to cause.name)
         RouteTrace.record(context, RouteTrace.Stage.ENGINE, cause, chip = "dns")
         logger("DNS: туннель не поднялся — $reason.")
-        stop(logger)
+        if (process.get() === started) stop(logger)
         return 0
     }
 

@@ -283,7 +283,7 @@ android {
             initWith(getByName("debug"))
             isDebuggable = false
             applicationIdSuffix = ".community"
-            versionNameSuffix = "-community.5"
+            versionNameSuffix = "-community.6"
             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             matchingFallbacks += listOf("debug")
             // Inherit the flavor setting. Only GitHub builds check the Community release channel.
@@ -330,7 +330,7 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("community")) { variant ->
-        variant.outputs.forEach { it.versionCode.set(173) }
+        variant.outputs.forEach { it.versionCode.set(174) }
     }
 }
 

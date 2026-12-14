@@ -14,7 +14,7 @@ import org.json.JSONObject
 internal object RouteJournal {
     const val LIMIT = 16
     enum class Event(val label: String) {
-        UP("Подключено"), FAILED("Не удалось подключиться"), STALLED("Передача остановилась"),
+        RECOVERED("DNS восстановлен"), UP("Подключено"), FAILED("Не удалось подключиться"), STALLED("Передача остановилась"),
         TIMEOUT("Время вышло"), DROPPED("Связь прервалась"), SKIP("Нет активного профиля"),
         CHANGED("Сеть изменилась"), SLOW("Не хватило скорости"), BAD("Контрольный ответ не прошёл проверку")
     }
@@ -61,7 +61,7 @@ internal object RouteJournal {
             val event = Event.values().firstOrNull { it.name == item.optString("event") } ?: continue
             when (event) {
                 Event.UP -> good++
-                Event.CHANGED, Event.SKIP -> Unit
+                Event.CHANGED, Event.SKIP, Event.RECOVERED -> Unit
                 else -> failed++
             }
             val time = format.format(java.util.Date(item.optLong("time")))
