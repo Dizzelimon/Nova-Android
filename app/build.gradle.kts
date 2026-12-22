@@ -282,8 +282,8 @@ android {
         create("community") {
             initWith(getByName("debug"))
             isDebuggable = false
-            applicationIdSuffix = ".community"
-            versionNameSuffix = "-community.6"
+            applicationIdSuffix = if (providers.gradleProperty("novaSmartPreview").isPresent) ".community.smart" else ".community"
+            versionNameSuffix = "-community.7-preview"
             signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             matchingFallbacks += listOf("debug")
             // Inherit the flavor setting. Only GitHub builds check the Community release channel.
@@ -330,7 +330,7 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("community")) { variant ->
-        variant.outputs.forEach { it.versionCode.set(174) }
+        variant.outputs.forEach { it.versionCode.set(175) }
     }
 }
 

@@ -146,6 +146,7 @@ internal class RouteDashboard(
             })
             tiles.add(tile("CDN и TURN", "Свои профили", R.drawable.ic_nova_key) { wizard() })
         }
+        if (android.os.Build.VERSION.SDK_INT >= 29) tiles.add(tile("Умный маршрут", "Прокси для приложений", R.drawable.ic_nova_route) { SmartSettings.show(activity) })
         tiles.add(tile("Транспорты", "Все режимы", R.drawable.ic_nova_route) { advanced() })
         tiles.add(tile("Настройки", "Вид и параметры", R.drawable.ic_nova_tune) { options.show() })
         tiles.forEach { (it.parent as? ViewGroup)?.removeView(it) }
@@ -331,7 +332,7 @@ internal class RouteDashboard(
         val volume = live.optLong("probeBytes") + if (checking) live.optInt("bytes") else 0
         val control = if (volume > 0) "Контрольные загрузки · " + DashboardMetrics.size(volume) else ""
         if (active) {
-            metrics.text = listOf(chart.sample(live, accent), control).filter { it.isNotBlank() }.joinToString("\n")
+            metrics.text = listOf(chart.sample(live, accent), control, if (restricted) live.optString("smartStatus") else "").filter { it.isNotBlank() }.joinToString("\n")
             if (!prefs.chart) chart.visibility = View.GONE
         } else {
             chart.reset()
@@ -441,6 +442,7 @@ internal class RouteDashboard(
         if (live.has("appRx")) append("\nТуннель · ↓ ").append(DashboardMetrics.size(live.optLong("appRx")))
             .append(" ↑ ").append(DashboardMetrics.size(live.optLong("appTx")))
         if (live.has("probeBytes")) append("\nКонтрольные загрузки · ").append(DashboardMetrics.size(live.optLong("probeBytes")))
+        if (live.has("smartStatus")) append("\nУмный маршрут · ").append(live.optString("smartStatus"))
         append("\n\nЖурнал Nova · до 160 событий за 7 дней\n").append(RouteTrace.report(activity, short = !exporting))
         append("\n\nПоследние подключения\n").append(RouteJournal.summary(RouteStore.history(activity)))
     }
