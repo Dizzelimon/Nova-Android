@@ -10478,15 +10478,13 @@ class NovaVpnService : OperaNativeVpnService() {
         operaTunLastExitCode = null
         val tunThread = Thread {
             try {
-                val exitCode = OperaNativeVpnService.runTun2proxy(
-                    this,
-                    "socks5://127.0.0.1:$socksPort",
-                    tunFd,
-                    true,
-                    VLESS_TUN_MTU.toChar(),
-                    TUN2PROXY_DNS_VIRTUAL,
-                    3,
-                )
+                val cm = getSystemService(android.net.ConnectivityManager::class.java)
+                val exitCode = SmartSession.run(this, tunFd, socksPort, restrictedStep,
+                    { selectUnderlyingNetwork(cm) }) { url, fd ->
+                    OperaNativeVpnService.runTun2proxy(
+                        this, url, fd, true, VLESS_TUN_MTU.toChar(), TUN2PROXY_DNS_VIRTUAL, 3,
+                    )
+                }
                 operaTunLastExitCode = exitCode
                 RouteTrace.record(this, TraceStage.EXIT, if (exitCode == 0) TraceCode.NONE else TraceCode.LOST)
                 LogManager.log("[tun2proxy] $backendLabel завершён с кодом $exitCode")
