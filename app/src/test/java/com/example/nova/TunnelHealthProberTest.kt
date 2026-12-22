@@ -20,14 +20,20 @@ class TunnelHealthProberTest {
     private val digest = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
     private val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
     private val trust = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+    // MockWebServer listens on one loopback address. Cancelling the LTE call
+    // can make OkHttp prefer the other family for the next call to localhost.
+    private val loopback = java.net.InetAddress.getByName("127.0.0.1")
     private val client = TunnelHealthProber.client().newBuilder().proxy(Proxy.NO_PROXY)
+        .dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = listOf(loopback)
+        })
         .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
 
     @Before fun start() {
         val keys = HandshakeCertificates.Builder().heldCertificate(certificate).build()
         server.useHttps(keys.sslSocketFactory(), false)
         server.protocols = listOf(Protocol.HTTP_1_1)
-        server.start()
+        server.start(loopback, 0)
     }
     @After fun stop() = server.shutdown()
 
@@ -106,7 +112,7 @@ class TunnelHealthProberTest {
 
     @Test fun stalledTlsIsNotADataFreeze() {
         // The TCP accept queue completes connect(), but no peer consumes the ClientHello.
-        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { tcp ->
+        java.net.ServerSocket(0, 1, loopback).use { tcp ->
             val url = "https://localhost:${tcp.localPort}/"
             val flight = TunnelHealthProber(listOf(url), digest, 700).request("route", client)
             assertEquals(TunnelHealthProber.Status.TIMEOUT, flight.await().status)
@@ -121,7 +127,7 @@ class TunnelHealthProberTest {
     }
 
     @Test fun deadlineRunsWithoutBlockingTheWatchdog() {
-        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { tcp ->
+        java.net.ServerSocket(0, 1, loopback).use { tcp ->
             val url = "https://localhost:${tcp.localPort}/"
             val prober = TunnelHealthProber(listOf(url), digest, 300)
             val flight = prober.request("lte", client)
